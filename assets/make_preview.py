@@ -1,110 +1,221 @@
 #!/usr/bin/env python3
 """Regenerate the README preview images from sample data.
 
-Renders the dashboard with fabricated-but-realistic numbers (so no real
-usage data ends up in the repo), then screenshots it with headless Chrome:
+Fabricates a throwaway tree of Claude Code transcripts, runs the real
+collector over it, and screenshots the result with headless Chrome:
 
     python3 assets/make_preview.py
     # -> assets/demo.html (gitignored), assets/preview-light.png, assets/preview-dark.png
+
+Going through `collect()` rather than hand-building the aggregate dict keeps
+the preview honest: the review engine, heatmap and drift chart all fire off
+the same code path a real run uses, so a broken check shows up here too.
+Nothing reads your own logs or config — see the two patches in `main()`.
 """
 
+import json
 import os
+import random
 import subprocess
 import sys
+import tempfile
+from datetime import datetime, timedelta, timezone
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 
-from claude_usage import build_html, rate  # noqa: E402
+import claude_usage as cu  # noqa: E402
 
 CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+DAYS = 30
+SEED = 11
 
-# project -> model -> raw token counts (input, output, cache_write, cache_read)
-SAMPLE = {
-    "acme-website": {
-        "claude-opus-4-8": (2_100_000, 940_000, 7_600_000, 96_000_000),
-        "claude-sonnet-5": (410_000, 130_000, 1_100_000, 14_500_000),
-    },
-    "data-pipeline": {
-        "claude-opus-4-8": (1_300_000, 610_000, 4_900_000, 61_000_000),
-        "claude-haiku-4-5": (95_000, 41_000, 380_000, 5_200_000),
-    },
-    "mobile-app": {
-        "claude-sonnet-5": (880_000, 320_000, 2_700_000, 33_000_000),
-        "claude-opus-4-8": (240_000, 88_000, 900_000, 9_800_000),
-    },
-    "internal-tools": {
-        "claude-opus-4-8": (410_000, 170_000, 1_500_000, 17_000_000),
-    },
-    "docs": {
-        "claude-haiku-4-5": (140_000, 52_000, 430_000, 4_100_000),
-    },
+# encoded project dir -> (workstream, sub-project). The real script derives
+# these by resolving folder names back to paths on disk; here they're declared.
+PROJECTS = {
+    "acme-web": ("Acme", "storefront"),
+    "acme-api": ("Acme", "billing-api"),
+    "acme-infra": ("Acme", "terraform"),
+    "pipeline": ("Data platform", "ingest-pipeline"),
+    "pipeline-dbt": ("Data platform", "dbt-models"),
+    "mobile": ("Mobile", "ios-app"),
+    "tools": ("Internal tools", "deploy-cli"),
+    "docs-site": ("Docs", "handbook"),
 }
 
-# relative daily weights over a two-week window (weekend dips)
-DAY_WEIGHTS = [4, 9, 11, 7, 10, 2, 1, 6, 12, 9, 8, 11, 3, 5]
+# project -> [(model, weight)]. Weights drive how often each model is picked.
+MODEL_MIX = {
+    "acme-web": [("claude-opus-5", 6), ("claude-sonnet-5", 3)],
+    "acme-api": [("claude-opus-5", 5), ("claude-opus-4-8", 3), ("claude-sonnet-5", 2)],
+    "acme-infra": [("claude-opus-4-8", 4), ("claude-sonnet-5", 3)],
+    "pipeline": [("claude-opus-5", 4), ("claude-sonnet-5", 4)],
+    "pipeline-dbt": [("claude-sonnet-5", 5), ("claude-haiku-4-5", 2)],
+    "mobile": [("claude-sonnet-5", 5), ("claude-opus-4-8", 2)],
+    "tools": [("claude-opus-4-8", 3), ("claude-haiku-4-5", 2)],
+    "docs-site": [("claude-haiku-4-5", 4), ("claude-sonnet-5", 1)],
+}
+
+PROJECT_WEIGHT = {                      # how much of the fleet each project gets
+    "acme-web": 22, "acme-api": 16, "acme-infra": 7,
+    "pipeline": 15, "pipeline-dbt": 8,
+    "mobile": 12, "tools": 6, "docs-site": 4,
+}
+
+SESSIONS = 140
+WORK_HOURS = [9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 20, 21]
+HOUR_WEIGHT = [6, 9, 10, 6, 4, 8, 10, 9, 7, 4, 3, 2]
+
+
+def pick(rng, pairs):
+    """Weighted choice over [(value, weight), ...]."""
+    total = sum(w for _, w in pairs)
+    n = rng.uniform(0, total)
+    for value, w in pairs:
+        n -= w
+        if n <= 0:
+            return value
+    return pairs[-1][0]
+
+
+def session_lines(rng, project, start, index):
+    """One fabricated transcript: a run of turns with context growing as it goes."""
+    # A few long sessions carry most of the cost, the way real usage does.
+    turns = rng.choice([3, 5, 8, 12, 18, 26, 40, 65, 95])
+    model = pick(rng, MODEL_MIX[project])
+    # Later weeks drift toward the pricier tier, so the drift chart has a story.
+    if rng.random() < 0.35 and start.date() > (datetime.now(timezone.utc) - timedelta(days=12)).date():
+        model = pick(rng, [(m, w) for m, w in MODEL_MIX[project] if m.startswith("claude-opus")]
+                     or MODEL_MIX[project])
+    effort = pick(rng, [("medium", 6), ("high", 3), ("low", 2)])
+    ctx = rng.randint(18_000, 34_000)   # tokens already in the window at turn 1
+    lines = []
+    for t in range(turns):
+        ts = start + timedelta(minutes=t * rng.uniform(1.5, 6.0))
+        out = rng.randint(400, 3_400)
+        new_input = rng.randint(300, 2_600)
+        # Each turn writes the new material into cache and re-reads everything.
+        usage = {
+            "input_tokens": rng.randint(4, 60),
+            "output_tokens": out,
+            "cache_creation_input_tokens": new_input + out // 2,
+            "cache_read_input_tokens": ctx,
+            "speed": "standard",
+        }
+        ctx += new_input + out
+        lines.append({
+            "timestamp": ts.astimezone(timezone.utc).isoformat().replace("+00:00", "Z"),
+            "effort": effort,
+            "isSidechain": rng.random() < 0.28,
+            "message": {
+                "id": "msg_{}_{}_{}".format(project, index, t),
+                "model": model,
+                "usage": usage,
+            },
+        })
+    return lines
+
+
+def fabricate(root, rng):
+    """Write a tree of transcripts under `root` shaped like ~/.claude/projects."""
+    now = datetime.now().astimezone()
+    weights = [(p, w) for p, w in PROJECT_WEIGHT.items()]
+    per_project = {}
+    for i in range(SESSIONS):
+        project = pick(rng, weights)
+        day = rng.randint(0, DAYS - 2)
+        # Weekends are quiet.
+        when = now - timedelta(days=day)
+        if when.weekday() >= 5 and rng.random() < 0.7:
+            continue
+        hour = pick(rng, list(zip(WORK_HOURS, HOUR_WEIGHT)))
+        start = when.replace(hour=hour, minute=rng.randint(0, 55),
+                             second=0, microsecond=0)
+        per_project.setdefault(project, []).append(session_lines(rng, project, start, i))
+
+    for project, sessions in per_project.items():
+        d = os.path.join(root, project)
+        os.makedirs(d, exist_ok=True)
+        for n, lines in enumerate(sessions):
+            with open(os.path.join(d, "session-{:03d}.jsonl".format(n)),
+                      "w", encoding="utf-8") as fh:
+                for obj in lines:
+                    fh.write(json.dumps(obj) + "\n")
+
+
+def fake_plan():
+    """A plausible subscription so the banner renders without touching your config."""
+    return {
+        "kind": "subscription",
+        "label": "Claude subscription",
+        "limits": [
+            {"label": "5-hour window", "pct": 31.0, "resets_at": None},
+            {"label": "7-day window", "pct": 58.0, "resets_at": None},
+        ],
+        "limits_age_h": 2.0,
+        "extra_usage": None,
+    }
 
 
 def main():
-    keys = ("input", "output", "cache_write", "cache_read")
-    projects, model_totals = [], {}
-    grand_cost = grand_tok = 0
-    for proj, models in SAMPLE.items():
-        p_models, p_tok, p_cost = {}, 0, 0.0
-        for model, raw in models.items():
-            toks = dict(zip(keys, raw))
-            r = rate(model)
-            c = sum(toks[k] * r[k] / 1e6 for k in keys)
-            t = sum(toks.values())
-            p_models[model] = {"tokens": toks, "total_tokens": t, "cost": c}
-            p_tok += t
-            p_cost += c
-            mt = model_totals.setdefault(model, {"tokens": 0, "cost": 0.0})
-            mt["tokens"] += t
-            mt["cost"] += c
-        projects.append({"project": proj, "total_tokens": p_tok, "cost": p_cost, "models": p_models})
-        grand_cost += p_cost
-        grand_tok += p_tok
-    projects.sort(key=lambda p: -p["cost"])
+    rng = random.Random(SEED)
 
-    scale = grand_cost / sum(DAY_WEIGHTS)
-    by_day = {"2026-07-{:02d}".format(7 + i): w * scale for i, w in enumerate(DAY_WEIGHTS)}
+    # Two patches, both about keeping real data out of the repo:
+    #   1) project names come from PROJECTS, not from folders on this machine
+    #   2) the plan banner is fabricated, not read from ~/.claude.json
+    cu.group_for = lambda resolved, encoded, base: PROJECTS.get(encoded, ("Other", encoded))
+    cu.resolve_project_path = lambda encoded: (None, encoded)
+    cu.detect_plan = fake_plan
 
-    data = {
-        "projects": projects,
-        "model_totals": model_totals,
-        "by_day": by_day,
-        "grand_cost": grand_cost,
-        "grand_tokens": grand_tok,
-        "responses": 3421,
-    }
+    tmp = tempfile.mkdtemp(prefix="cur-preview-")
+    try:
+        fabricate(tmp, rng)
+        data = cu.collect(tmp, DAYS)
+        if not data:
+            sys.exit("sample data produced no usage — check fabricate()")
+        html = cu.build_html(data, DAYS)
+    finally:
+        for dirpath, _, names in os.walk(tmp, topdown=False):
+            for n in names:
+                os.remove(os.path.join(dirpath, n))
+            os.rmdir(dirpath)
 
-    html = build_html(data, 14)
-    # Headless Chrome inherits the OS appearance, so pin each variant explicitly:
-    # light strips the dark media block; dark promotes its tokens to :root.
-    import re
-    pat = r"@media \(prefers-color-scheme:dark\)\{:root\{(.*?)\}\}"
-    m = re.search(pat, html, re.S)
-    dark_html = html.replace("</head>", "<style>:root{" + m.group(1) + "}</style></head>", 1)
-    light_html = re.sub(pat, "", html, count=1, flags=re.S)
+    print("  {:,} responses · {} · {}".format(
+        data["responses"], cu.fmt_tokens(data["grand_tokens"]),
+        cu.fmt_cost(data["grand_cost"])))
 
-    shots = []
-    for name, doc in (("demo.html", light_html), ("demo-dark.html", dark_html)):
+    # A third shot framing section 07 on its own: masthead and KPI strip stay
+    # (they anchor the numbers the findings cite), the narrative sections go.
+    ONLY_REVIEW = ("<style>footer,.plan,.note,section:not(:has(.finds))"
+                   "{display:none}section:has(.finds){padding-top:8px}</style>")
+
+    # Headless Chrome inherits the OS appearance, so pin each variant by
+    # pre-checking the theme radio the page already ships.
+    variants = [
+        ("demo.html", 'id="t-light"', "preview-light.png", 1500, ""),
+        ("demo-dark.html", 'id="t-dark"', "preview-dark.png", 1500, ""),
+        ("demo-review.html", 'id="t-light"', "preview-review.png", 1180, ONLY_REVIEW),
+    ]
+    for name, radio, shot, height, extra in variants:
+        doc = html.replace(' id="t-auto" checked', ' id="t-auto"', 1)
+        doc = doc.replace(radio, radio + " checked", 1)
+        if extra:
+            doc = doc.replace("</head>", extra + "</head>", 1)
         path = os.path.join(HERE, name)
         with open(path, "w", encoding="utf-8") as fh:
             fh.write(doc)
         print("wrote", path)
-        shots.append(path)
+        if not os.path.exists(CHROME):
+            continue
+        out = os.path.join(HERE, shot)
+        subprocess.run(
+            [CHROME, "--headless", "--disable-gpu", "--force-device-scale-factor=2",
+             "--window-size=1120,{}".format(height), "--screenshot=" + out,
+             "file://" + path],
+            check=True, capture_output=True)
+        print("wrote", out)
 
     if not os.path.exists(CHROME):
         sys.exit("Chrome not found — open assets/demo.html and screenshot manually.")
-    for demo, name in zip(shots, ("preview-light.png", "preview-dark.png")):
-        out = os.path.join(HERE, name)
-        subprocess.run(
-            [CHROME, "--headless", "--disable-gpu", "--force-device-scale-factor=2",
-             "--window-size=1120,1400", "--screenshot=" + out, "file://" + demo],
-            check=True, capture_output=True)
-        print("wrote", out)
 
 
 if __name__ == "__main__":

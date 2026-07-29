@@ -2,7 +2,7 @@
 
 # claude-usage-report
 
-**A local token & cost dashboard for [Claude Code](https://claude.com/claude-code) — spend by day, model, and project, from the logs already on your machine.**
+**A local token & cost dashboard for [Claude Code](https://claude.com/claude-code) — spend by day, model, and project, plus a plain-language review of what to change, from the logs already on your machine.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-3f5147.svg)](LICENSE)
 [![Python 3.7+](https://img.shields.io/badge/python-3.7%2B-8c4820.svg)](claude_usage.py)
@@ -22,28 +22,58 @@ Claude Code keeps a transcript of every session under `~/.claude/projects/`, wit
 ```
 $ python3 claude_usage.py
 Scanning /Users/you/.claude/projects (last 30 days)...
-  3,421 model responses · 268.0M tokens · est. $279.20
+  3,992 model responses · 511.4M tokens · est. $355.27
 Report written to /Users/you/claude-usage-report/claude-usage-report.html
 ```
 
 One script, no dependencies, no network calls. Nothing leaves your machine.
 
+> [!WARNING]
+> **v1.2.0-beta.1 is a pre-release.** The report was rebuilt around a new narrative layout and a usage review engine, and it has not been tested against many machines yet. `main` still carries stable [v1.1.0](https://github.com/ClearMountainDigital/claude-usage-report/releases/tag/v1.1.0). See [Trying the beta](#trying-the-beta) — and please [open an issue](https://github.com/ClearMountainDigital/claude-usage-report/issues) if a number looks wrong.
+
+## What's new in the beta
+
+**A review of your usage, generated from your own numbers.** The report ends with ranked findings — each one fired because something in *your* data crossed a threshold, and each carries the evidence that set it off, why it matters, and what to do about it.
+
+<div align="center">
+  <img alt="The review section, showing generated findings with evidence and actions (sample data)" src="assets/preview-review.png">
+</div>
+
+Nothing is a fixed checklist. The engine runs ten checks against the shape of your own distribution — model tier vs. context size, how cost scales with session depth, cache hit ratio, fast-mode share, subagent share, reasoning effort mix, workstream concentration, day-to-day burstiness, context tax, and limit headroom. Most runs surface three to six. A check that can't support a claim from your data stays silent rather than guessing, so a quiet report is a real signal, not a broken one. Findings you're already doing well land in a separate **Already in good shape** list.
+
+**It knows whether you're on a subscription.** If you're on a Claude plan, dollars aren't a bill — you already paid a flat fee, and the number really tells you how fast you're consuming your limits. The report says so, and shows your **actual** 5-hour and 7-day limit utilization when Claude Code has it cached locally. On API billing it says that instead, and the dollars mean what they say.
+
+**A plain-language primer.** Collapsible answers to the questions the numbers raise — why cache reads dominate the token count, what "context tax" means, why a long session costs more per turn than a short one. Useful whether this is your first report or your fiftieth.
+
+**And a rebuilt report around it** — a written headline that reads your trend rather than restating the total, a cadence chart with a trailing mean, token anatomy weighted by volume *and* by dollars, per-model all-in cost per 1K tokens of output, projects folded into the folder tree they came from, an hour × weekday heatmap, and a model-mix drift chart.
+
 ## Features
 
-- **Estimated spend** — headline total for the window, plus cost by day with peak-day callout
-- **Cost by model** — every model that ran, with token volume, dollar share, and share bars
-- **Cost by project** — ranked rows; click any row to expand a per-model breakdown with a stacked bar of where the tokens went (output / input / cache write / cache read)
-- **Honest methodology** — the rate table and cache multipliers used are printed in the report footer, and the page is labeled as an estimate, not a bill
+- **Estimated spend** — headline total for the window, monthly pace from the trailing 7-day rate, cache savings, and context tax
+- **Usage review** — ranked, evidence-carrying findings generated from your own distribution, not a static checklist
+- **Plan awareness** — detects subscription vs. API billing and surfaces real limit utilization when available
+- **Cost by model** — share of spend plus all-in dollars per 1K tokens of actual output, which list prices hide
+- **Cost by workstream** — projects resolved back to their real folder paths and grouped by the tree they live in; expand for session paths and per-token-type splits
+- **Rhythm & drift** — hour × weekday heatmap, and weekly model mix so tier creep is visible
+- **Honest methodology** — the rate table and cache multipliers are printed in the footer, and the page is labeled an estimate, not a bill
 - **Auto / Light / Dark** — a theme switch in the header that defaults to your OS, built in pure CSS (`:has()` + hidden radios) so it stays zero-JavaScript
-- **Accessible** — semantic landmarks and WCAG AA contrast in both themes; scores 100 on Lighthouse accessibility
-- **Renders anywhere, forever** — the report is fully static HTML (zero JavaScript, native `<details>` expanders) with inline CSS and no external assets
+- **Accessible** — semantic landmarks and WCAG AA contrast in both themes
+- **Renders anywhere, forever** — fully static HTML (zero JavaScript, native `<details>` expanders) with inline CSS and no external assets
 
 > [!NOTE]
 > Everything is computed from the JSONL transcripts Claude Code already writes — no daemon, no API calls, no telemetry. Responses are de-duplicated by message ID, so streamed and retried events aren't double-counted.
 
+## Privacy
+
+The report is a file people share, so it's built to be shareable.
+
+Plan detection reads exactly two things from `~/.claude.json`: the **billing type** (`subscription` / `api`) and the **limit utilization percentages** Claude Code caches there. It never reads or writes your email address, account UUID, organization UUID or name, display name, user ID, or machine ID — and the generated HTML contains none of them. If the file is missing or unreadable, the report says billing is unknown and carries on.
+
+Project names come from folder paths on your machine, so they *are* in the report. Skim before you post one publicly.
+
 ## Installation
 
-**One-liner** — fetch the script and run it:
+**One-liner** — fetch the stable script and run it:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/ClearMountainDigital/claude-usage-report/main/claude_usage.py -o claude_usage.py && python3 claude_usage.py
@@ -61,6 +91,16 @@ python3 claude_usage.py
 
 On Windows, use `py -3 claude_usage.py` if `python3` isn't on your PATH.
 
+### Trying the beta
+
+The beta lives on the `feat/usage-review-engine` branch, so it can't disturb a stable install:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/ClearMountainDigital/claude-usage-report/feat/usage-review-engine/claude_usage.py -o claude_usage_beta.py && python3 claude_usage_beta.py
+```
+
+Same requirements, same flags, same zero dependencies. It only reads your logs, so the worst case is a report that looks wrong — delete the HTML and go back to stable. Reports of wrong numbers, findings that don't match reality, or projects grouped oddly are all useful: [open an issue](https://github.com/ClearMountainDigital/claude-usage-report/issues).
+
 ## Requirements
 
 | Need | Why | Install |
@@ -75,11 +115,16 @@ No pip packages, no `jq`, no Node.
 
 | Section | What it shows |
 |---|---|
-| **KPI row** | Estimated spend, total tokens, active days (with peak day), top project by cost |
-| **Estimated cost by day** | Bar chart across the window; labels thin out automatically on wide windows |
-| **Cost by model** | Per-model cost, token volume, and percent of total spend |
-| **Cost by project** | Ranked, expandable rows — each opens into per-model lines with a stacked token-type bar and legend |
-| **Methodology & rates** | The exact $/1M rates applied, cache multipliers, and de-duplication notes |
+| **Plan banner** | Subscription or API billing, and real 5-hour / 7-day limit utilization when Claude Code has it cached |
+| **KPI row** | Estimated spend, monthly pace, dollars avoided by caching, context tax |
+| **01 · The headline** | A written read of the window's trend, plus a pace card projecting the trailing 7-day rate forward |
+| **02 · Cadence** | Every calendar day in the window including quiet ones, with a trailing 7-day mean line |
+| **03 · Anatomy of the bill** | The four token types weighted by volume, then by dollars — the gap between the bars is the point |
+| **04 · Model economics** | Share of spend, and all-in dollars per 1K tokens of real output with context overhead included |
+| **05 · Projects** | Workstreams folded into the folder tree they came from; expand for session paths and token splits |
+| **06 · Rhythm & drift** | Hour × weekday heatmap, and weekly model mix so tier creep shows up |
+| **07 · Review** | Ranked findings with evidence, reasoning and actions — plus a plain-language primer |
+| **Footer** | The exact $/1M rates applied, cache multipliers, de-duplication and privacy notes |
 
 ## Options
 
@@ -114,7 +159,7 @@ Rates change. They live in one dict at the top of [`claude_usage.py`](claude_usa
 
 ```python
 RATES = {
-    "claude-opus-4-8":  (5.0, 25.0),   # (input, output)
+    "claude-opus-5":    (5.0, 25.0),   # (input, output)
     "claude-sonnet-5":  (2.0, 10.0),   # intro pricing through 2026-08-31
     "claude-haiku-4-5": (1.0, 5.0),
     # ...
@@ -134,16 +179,24 @@ Cache writes bill at 1.25× input (the 5-minute-TTL rate Claude Code uses); cach
 | `No usage found in the last N days` | Fresh install or long idle stretch — widen the window with `--days 90` |
 | `python3: command not found` (Windows) | Use `py -3 claude_usage.py` |
 | Numbers don't match my Anthropic invoice | Expected — this is list-price math over local logs. Plans, credits, and batch discounts aren't visible locally. Official numbers: [console.anthropic.com](https://console.anthropic.com) |
+| Billing shows "Unknown" | `~/.claude.json` is missing or in a non-standard location. Everything except the plan banner still works |
+| No limit percentages in the banner | Claude Code only caches them after a recent session. Run Claude Code once, then regenerate |
+| The review section is nearly empty | Checks stay silent when your data can't support a claim — usually a short window or a single model. Try `--days 90` |
 | A model shows `(default)` in the footer | It's missing from `RATES` — add its prices to the dict |
+| A project is grouped somewhere odd | Folder names are recovered from Claude Code's flattened directory names, which is lossy. Please open an issue with the folder name |
 | Report shows fewer active days than expected | Only days with logged usage appear; the chart doesn't pad empty days |
 
 ## How it works
 
-Claude Code appends a JSON line per event to `~/.claude/projects/<project>/<session>.jsonl`. Each assistant message carries a `usage` object with `input_tokens`, `output_tokens`, `cache_creation_input_tokens`, and `cache_read_input_tokens`. The script walks every transcript, keeps events inside the window, de-duplicates by `(message id, output tokens)` so streamed chunks and retries count once, buckets by local calendar day, and multiplies by the rate table. Project folder names are made readable by stripping your home directory and whatever path prefix all your projects share.
+Claude Code appends a JSON line per event to `~/.claude/projects/<project>/<session>.jsonl`. Each assistant message carries a `usage` object with `input_tokens`, `output_tokens`, `cache_creation_input_tokens`, and `cache_read_input_tokens`. The script walks every transcript, keeps events inside the window, de-duplicates by `(message id, output tokens)` so streamed chunks and retries count once, buckets by local calendar day, and multiplies by the rate table.
+
+Alongside the money it tracks the signals the review engine needs: which model ran each turn, how deep into its session that turn was, how much context it carried, whether it was a subagent turn (`isSidechain`), its reasoning effort, and whether fast mode was on. Those feed the checks in section 07.
+
+Project folder names are flattened by Claude Code — every non-alphanumeric character becomes `-`, which is lossy. The script recovers real paths by matching candidates against directories that actually exist on your machine, then groups projects by the folder tree they share.
 
 The report is generated as plain HTML with inline CSS — no JavaScript, no external assets — so it renders identically in any browser, email, or archive, and can't break when a CDN or script policy changes. Even the Auto / Light / Dark theme switch is pure CSS (hidden radio inputs plus the `:has()` selector), so theming needs no script either.
 
-The preview images above are generated from **sample data** by [`assets/make_preview.py`](assets/make_preview.py); your report will show your own projects.
+The preview images above are generated from **sample data** by [`assets/make_preview.py`](assets/make_preview.py), which fabricates a throwaway transcript tree and runs the real collector over it. Your report will show your own projects.
 
 ## Uninstall
 
