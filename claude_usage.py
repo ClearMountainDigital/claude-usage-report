@@ -1044,13 +1044,11 @@ def verdict(a, data):
     where = ("near the end" if a["peak_i"] >= n - third else
              "near the start" if a["peak_i"] < third else "in the middle")
     tail = ""
-    if first_half > 0 and ratio >= 1.25:
-        # Is the rise every day, or one busy day? Take the busiest day out and look again.
-        e_cost, e_n, l_cost, l_n = first_half, early, last_half, late
-        if a["peak_i"] >= a["half"]:
-            l_cost, l_n = l_cost - a["max_day"], l_n - 1
-        else:
-            e_cost, e_n = e_cost - a["max_day"], e_n - 1
+    if first_half > 0 and ratio >= 1.25 and a["peak_i"] >= a["half"]:
+        # Is the rise every day, or one busy day? Take the busiest day out and look
+        # again. (A busiest day in the first half only makes the rise bigger.)
+        e_cost, e_n = first_half, early
+        l_cost, l_n = last_half - a["max_day"], late - 1
         ratio_x = safe_div(safe_div(l_cost, l_n), safe_div(e_cost, e_n), 0.0)
         tail = (" Even without that day, the second half cost {} as much per day, so "
                 "this is a real trend.".format(fmt_mult(ratio_x)) if ratio_x >= 1.25 else
@@ -1634,7 +1632,10 @@ def build_model_rows(data, order, mcolor):
 
 
 def spark_buckets(span):
-    """The period cut into SPARK_SEGMENTS runs of days, as even as the count allows."""
+    """The period's full days cut into SPARK_SEGMENTS runs, as even as the count allows."""
+    # Today isn't over: a part that ends on it would look like a drop.
+    if len(span) > 1 and span[-1] == datetime.now().astimezone().date():
+        span = span[:-1]
     n = len(span)
     k = max(1, min(SPARK_SEGMENTS, n))
     return [span[i * n // k:(i + 1) * n // k] for i in range(k)]

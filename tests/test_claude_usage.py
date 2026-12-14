@@ -1129,5 +1129,20 @@ class SeventeenthReview(unittest.TestCase):
         self.assertIn("One Day", title)
 
 
+class EighteenthReview(unittest.TestCase):
+    def test_busy_first_day_is_not_called_one_busy_day(self):
+        a = cu.analyse(by_day_data([10.0, 0, 0, 0, 4, 4, 4, 4, 0.0]))
+        title, body = cu.verdict(a, {})
+        self.assertIn("Going Up", title)
+        self.assertNotIn("one busy day", body)
+
+    def test_trend_line_leaves_out_today(self):
+        today = datetime.now().astimezone().date()
+        span = [today - timedelta(days=29 - i) for i in range(30)]
+        parts = cu.spark_buckets(span)
+        self.assertNotIn(today, [d for b in parts for d in b])
+        self.assertEqual(sum(len(b) for b in parts), 29)
+
+
 if __name__ == "__main__":
     unittest.main()
