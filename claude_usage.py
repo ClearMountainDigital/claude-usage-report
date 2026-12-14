@@ -22,6 +22,7 @@ import glob
 import html as H
 import json
 import os
+import re
 import sys
 import webbrowser
 from collections import defaultdict
@@ -29,39 +30,80 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 # ---------------------------------------------------------------------------
-# Pricing — $ per 1M tokens: (input, output). Edit here as prices change.
-# Cache writes bill at 1.25x input (5-min TTL); cache reads at 0.1x input.
-# Source: platform.claude.com/docs pricing (checked 2026-07).
+# Pricing — $ per 1M tokens, copied from the published price list.
+# Source: platform.claude.com/docs/en/about-claude/pricing (checked 2026-12-13).
+# Edit here as prices change.
+#
+# Each row: (input, 5-min cache write, 1-hour cache write, cache read, output).
+# Cache writes are 1.25x (5 min) and 2x (1 hour) the input price on every model.
+# Cache reads are NOT one multiplier: 0.025x on Fable/Mythos 5.1-5.2, 0.05x on
+# Opus 5.5 and Sonnet 5.5, 0.1x on everything else. So each row lists all five.
 # ---------------------------------------------------------------------------
 RATES = {
-    "claude-fable-5":            (10.0, 50.0),
-    "claude-mythos-5":           (10.0, 50.0),
-    "claude-opus-4-8":           (5.0, 25.0),
-    "claude-opus-4-7":           (5.0, 25.0),
-    "claude-opus-4-6":           (5.0, 25.0),
-    "claude-opus-4-5":           (5.0, 25.0),
-    "claude-sonnet-5":           (2.0, 10.0),   # intro pricing through 2026-08-31 (list: 3/15)
-    "claude-sonnet-4-6":         (3.0, 15.0),
-    "claude-sonnet-4-5":         (3.0, 15.0),
-    "claude-haiku-4-5":          (1.0, 5.0),
-    "claude-haiku-4-5-20251001": (1.0, 5.0),
+    "claude-fable-5-2":  (8.0,  10.0,  16.0, 0.20, 40.0),
+    "claude-mythos-5-2": (8.0,  10.0,  16.0, 0.20, 40.0),
+    "claude-fable-5-1":  (10.0, 12.50, 20.0, 0.25, 50.0),
+    "claude-mythos-5-1": (10.0, 12.50, 20.0, 0.25, 50.0),
+    "claude-fable-5":    (10.0, 12.50, 20.0, 1.00, 50.0),
+    "claude-mythos-5":   (10.0, 12.50, 20.0, 1.00, 50.0),
+    "claude-opus-5-5":   (4.0,  5.0,   8.0,  0.20, 20.0),
+    "claude-opus-5":     (5.0,  6.25,  10.0, 0.50, 25.0),
+    "claude-opus-4-8":   (5.0,  6.25,  10.0, 0.50, 25.0),
+    "claude-opus-4-7":   (5.0,  6.25,  10.0, 0.50, 25.0),
+    "claude-opus-4-6":   (5.0,  6.25,  10.0, 0.50, 25.0),
+    "claude-opus-4-5":   (5.0,  6.25,  10.0, 0.50, 25.0),
+    "claude-opus-4-1":   (15.0, 18.75, 30.0, 1.50, 75.0),
+    "claude-opus-4":     (15.0, 18.75, 30.0, 1.50, 75.0),
+    "claude-sonnet-5-5": (2.0,  2.50,  4.0,  0.10, 10.0),
+    "claude-sonnet-5":   (2.0,  2.50,  4.0,  0.20, 10.0),  # intro price became the standard price
+    "claude-sonnet-4-6": (3.0,  3.75,  6.0,  0.30, 15.0),
+    "claude-sonnet-4-5": (3.0,  3.75,  6.0,  0.30, 15.0),
+    "claude-sonnet-4":   (3.0,  3.75,  6.0,  0.30, 15.0),
+    "claude-haiku-5-5":  (0.10, 0.125, 0.20, 0.01, 0.50),  # prompts up to 100K tokens
+    "claude-haiku-4-5":  (1.0,  1.25,  2.0,  0.10, 5.0),
 }
-DEFAULT_RATE = (5.0, 25.0)  # unknown models fall back to Opus-tier pricing
-CACHE_WRITE_MULT = 1.25
-CACHE_READ_MULT = 0.10
+# Claude Haiku 5.5 charges more when one request's prompt (input + cache write
+# + cache read) is over 100,000 tokens. The whole request pays the higher row.
+HAIKU_LONG_PROMPT = 100_000
+LONG_PROMPT_RATES = {
+    "claude-haiku-5-5":  (0.50, 0.625, 1.0, 0.05, 2.50),
+}
+# Fast mode: (input, output). Cache multipliers apply on top of these, using
+# the same ratios as the model's standard row.
+FAST_RATES = {
+    "claude-fable-5-2":  (16.0, 80.0),
+    "claude-mythos-5-2": (16.0, 80.0),
+    "claude-opus-5-5":   (8.0, 40.0),
+    "claude-opus-5":     (10.0, 50.0),
+}
+# US-only processing (inference_geo "us") costs 1.1x on every token type.
+US_GEO_MULT = 1.1
+# Models missing from the table are priced as the current default model and
+# marked "(default)" in the report footer. Add a row when a new model ships.
+DEFAULT_MODEL = "claude-opus-5-5"
 
 DISPLAY_NAMES = {
+    "claude-fable-5-2": "Fable 5.2",
+    "claude-mythos-5-2": "Mythos 5.2",
+    "claude-fable-5-1": "Fable 5.1",
+    "claude-mythos-5-1": "Mythos 5.1",
     "claude-fable-5": "Fable 5",
     "claude-mythos-5": "Mythos 5",
+    "claude-opus-5-5": "Opus 5.5",
+    "claude-opus-5": "Opus 5",
     "claude-opus-4-8": "Opus 4.8",
     "claude-opus-4-7": "Opus 4.7",
     "claude-opus-4-6": "Opus 4.6",
     "claude-opus-4-5": "Opus 4.5",
+    "claude-opus-4-1": "Opus 4.1",
+    "claude-opus-4": "Opus 4",
+    "claude-sonnet-5-5": "Sonnet 5.5",
     "claude-sonnet-5": "Sonnet 5",
     "claude-sonnet-4-6": "Sonnet 4.6",
     "claude-sonnet-4-5": "Sonnet 4.5",
+    "claude-sonnet-4": "Sonnet 4",
+    "claude-haiku-5-5": "Haiku 5.5",
     "claude-haiku-4-5": "Haiku 4.5",
-    "claude-haiku-4-5-20251001": "Haiku 4.5",
 }
 
 # (light, dark) color pairs assigned to models in cost order.
@@ -78,18 +120,48 @@ PALETTE = [
 TOKEN_TYPES = [("output", 1.0), ("input", 0.75), ("cache_write", 0.5), ("cache_read", 0.28)]
 
 
-def rate(model):
-    inp, out = RATES.get(model, DEFAULT_RATE)
-    return {
-        "input": inp,
-        "output": out,
-        "cache_write": inp * CACHE_WRITE_MULT,
-        "cache_read": inp * CACHE_READ_MULT,
-    }
+_DATE_SUFFIX = re.compile(r"-\d{8}$")
+
+
+def canonical_model(model):
+    """Model id as the rate table spells it: drop a dated snapshot suffix."""
+    return _DATE_SUFFIX.sub("", model)
+
+
+def known_model(model):
+    return canonical_model(model) in RATES
+
+
+def rate_row(model):
+    return RATES.get(canonical_model(model), RATES[DEFAULT_MODEL])
+
+
+def request_cost(model, toks, speed=None, geo=None):
+    """Dollar cost of one reply.
+
+    toks holds input, output, cache_write_5m, cache_write_1h and cache_read.
+    Prices are chosen per reply because fast mode, US-only processing and the
+    Haiku 5.5 long-prompt price all depend on the single request.
+    """
+    m = canonical_model(model)
+    inp, w5, w1, rd, out = rate_row(m)
+    prompt = toks["input"] + toks["cache_write_5m"] + toks["cache_write_1h"] + toks["cache_read"]
+    if m in LONG_PROMPT_RATES and prompt > HAIKU_LONG_PROMPT:
+        inp, w5, w1, rd, out = LONG_PROMPT_RATES[m]
+    if speed == "fast" and m in FAST_RATES:
+        f_in, f_out = FAST_RATES[m]
+        scale = f_in / inp
+        inp, w5, w1, rd, out = f_in, w5 * scale, w1 * scale, rd * scale, f_out
+    cost = (toks["input"] * inp + toks["cache_write_5m"] * w5 + toks["cache_write_1h"] * w1
+            + toks["cache_read"] * rd + toks["output"] * out) / 1e6
+    if geo == "us":
+        cost *= US_GEO_MULT
+    return cost
 
 
 def display_name(model):
-    return DISPLAY_NAMES.get(model, model)
+    m = canonical_model(model)
+    return DISPLAY_NAMES.get(m, m)
 
 
 def strip_home(encoded, home_prefix):
@@ -186,22 +258,35 @@ def collect(claude_dir, days):
                     continue
                 if mid:
                     seen.add(key)
-                model = msg.get("model", "unknown")
+                model = msg.get("model") or "unknown"
                 if model.startswith("<"):  # skip synthetic placeholder entries
                     continue
-                toks = {
+                model = canonical_model(model)
+                cache_write = usage.get("cache_creation_input_tokens", 0) or 0
+                split = usage.get("cache_creation") or {}
+                w1h = split.get("ephemeral_1h_input_tokens", 0) or 0
+                w5m = split.get("ephemeral_5m_input_tokens", 0) or 0
+                if w1h + w5m != cache_write:
+                    # Older logs have no split: treat unaccounted writes as 5-minute.
+                    w5m = max(cache_write - w1h, 0)
+                priced = {
                     "input": usage.get("input_tokens", 0) or 0,
                     "output": usage.get("output_tokens", 0) or 0,
-                    "cache_write": usage.get("cache_creation_input_tokens", 0) or 0,
+                    "cache_write_5m": w5m,
+                    "cache_write_1h": w1h,
                     "cache_read": usage.get("cache_read_input_tokens", 0) or 0,
                 }
-                if not any(toks.values()):
+                if not any(priced.values()):
                     continue
-                for k, v in toks.items():
-                    proj_model[proj][model][k] += v
-                r = rate(model)
+                cost = request_cost(model, priced, usage.get("speed"), usage.get("inference_geo"))
+                bucket = proj_model[proj][model]
+                bucket["input"] += priced["input"]
+                bucket["output"] += priced["output"]
+                bucket["cache_write"] += w5m + w1h
+                bucket["cache_read"] += priced["cache_read"]
+                bucket["cost"] += cost
                 day = dt.astimezone().strftime("%Y-%m-%d")
-                day_cost[day] += sum(toks[k] * r[k] / 1e6 for k in toks)
+                day_cost[day] += cost
                 responses += 1
 
     if not proj_model:
@@ -213,9 +298,9 @@ def collect(claude_dir, days):
     grand_tok = 0
     for proj, models in proj_model.items():
         p_tok, p_cost, p_models = 0, 0.0, {}
-        for model, toks in models.items():
-            r = rate(model)
-            c = sum(toks[k] * r[k] / 1e6 for k in toks)
+        for model, acc in models.items():
+            c = acc["cost"]
+            toks = {k: acc[k] for k in ("input", "output", "cache_write", "cache_read")}
             t = sum(toks.values())
             p_models[model] = {"tokens": dict(toks), "total_tokens": t, "cost": c}
             p_tok += t
@@ -405,7 +490,7 @@ footer h3{font-size:11px;font-family:ui-monospace,Menlo,monospace;letter-spacing
   </header>
 
   <main>
-  <div class="note"><span>&#9888;&#65038;</span><span><b>Estimate from local session logs</b>, not official Anthropic billing. Costs apply published per-model rates to the token counts in <code>~/.claude/projects</code>. Cache reads billed at 0.1&times; input, cache writes at 1.25&times; (5-min TTL). Official figures: console.anthropic.com.</span></div>
+  <div class="note"><span>&#9888;&#65038;</span><span><b>Estimate from local session logs</b>, not official Anthropic billing. Costs apply published per-model rates to the token counts in <code>~/.claude/projects</code>. Each reply is priced at its model&rsquo;s published rates, with 5-minute and 1-hour cache writes priced separately. Official figures: console.anthropic.com.</span></div>
 
   <div class="kpis">
     <div class="kpi accent"><div class="lbl">Est. Spend</div><div class="val">__KCOST__</div><div class="sub">__DAYSN__-day total</div></div>
@@ -433,7 +518,7 @@ footer h3{font-size:11px;font-family:ui-monospace,Menlo,monospace;letter-spacing
   <footer>
     <h3>Methodology &amp; rates ($ / 1M tokens)</h3>
     <div class="rates">__RATES__</div>
-    <div class="disc">Token counts are de-duplicated by message ID across all local session transcripts. Cache-read tokens (context re-fed cheaply each turn) usually dominate raw token volume but are the least expensive component. Models not in the rate table fall back to Opus-tier pricing. Generated by claude-usage-report · <a href="https://mountainlabs.ai" style="color:var(--accent);text-decoration:underline">MountainLabs.ai</a>.</div>
+    <div class="disc">Token counts are de-duplicated by message ID across all local session transcripts. Cache-read tokens (context re-fed cheaply each turn) usually dominate raw token volume but are the least expensive component. Models not in the rate table are priced as Opus 5.5 and marked (default). Fast mode, US-only processing and Haiku 5.5 long prompts use their own published prices. Web search fees ($10 per 1,000 searches) are not included. Generated by claude-usage-report · <a href="https://mountainlabs.ai" style="color:var(--accent);text-decoration:underline">MountainLabs.ai</a>.</div>
   </footer>
 </div>
 </body>
@@ -522,10 +607,11 @@ def build_html(data, days):
     # rates footer, only for models that appeared
     rate_rows = []
     for m in models_sorted:
-        inp, out = RATES.get(m, DEFAULT_RATE)
-        star = "" if m in RATES else ' <span style="color:var(--faint)">(default)</span>'
-        rate_rows.append('<div><span class="rn">{}</span> · in ${:g} · out ${:g}{}</div>'
-                         .format(H.escape(display_name(m)), inp, out, star))
+        inp, w5, w1, rd, out = rate_row(m)
+        star = "" if known_model(m) else ' <span style="color:var(--faint)">(default)</span>'
+        rate_rows.append('<div><span class="rn">{}</span> · in ${:g} · cache write ${:g} (5 min) / ${:g} (1 h)'
+                         ' · cache read ${:g} · out ${:g}{}</div>'
+                         .format(H.escape(display_name(m)), inp, w5, w1, rd, out, star))
 
     top_name = top["project"] if len(top["project"]) <= 22 else top["project"][:21] + "…"
 
