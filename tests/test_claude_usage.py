@@ -140,7 +140,7 @@ class Page(unittest.TestCase):
         cls.saved = (cu.detect_plan, cu.group_for, cu.resolve_project_path)
         cu.detect_plan = lambda: {"kind": "subscription", "label": "Claude subscription",
                                   "limits": [], "limits_age_h": None, "extra_usage": None}
-        cu.group_for = lambda resolved, encoded, base: ("Group " + encoded, encoded)
+        cu.group_for = lambda resolved, encoded, base, home_base=None: ("Group " + encoded, encoded)
         cu.resolve_project_path = lambda encoded: (None, encoded)
         cls.data = cu.collect(cls.tmp, 30)
         cls.html = cu.build_html(cls.data, 30)
@@ -338,7 +338,6 @@ class ThirdReview(unittest.TestCase):
         path = os.path.join(home, "code", "app")
         group, child = cu.group_for((path, ""), "x", base)
         self.assertNotIn(os.path.basename(home), group + child)
-        self.assertEqual(group, "~")
 
     def test_one_fast_reply_is_not_urgent(self):
         data = {"speeds": {"fast": 1, "standard": 9999}}
@@ -488,6 +487,64 @@ class FifthReview(unittest.TestCase):
         self.assertEqual(plan["limits"], [])
         plan = Plan.detect(None, [1, 2, 3])
         self.assertEqual(plan["kind"], "unknown")
+
+
+def write_replies(path, rows):
+    """rows: (session id, agent id or None) per reply, one minute apart, ending now."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    now = datetime.now(timezone.utc)
+    with open(path, "a", encoding="utf-8") as fh:
+        for i, (sid, agent) in enumerate(rows):
+            obj = {"timestamp": (now - timedelta(minutes=len(rows) - i)).isoformat()
+                   .replace("+00:00", "Z"),
+                   "sessionId": sid, "isSidechain": agent is not None,
+                   "message": {"id": "{}-{}-{}".format(sid, agent, i),
+                               "model": "claude-opus-5-5",
+                               "usage": {"input_tokens": 1, "output_tokens": 1}}}
+            if agent:
+                obj["agentId"] = agent
+            fh.write(json.dumps(obj) + "\n")
+
+
+class SixthReview(unittest.TestCase):
+    def test_subagent_files_belong_to_their_session(self):
+        tmp = tempfile.mkdtemp(prefix="cur-sess-")
+        try:
+            proj = os.path.join(tmp, "p")
+            write_replies(os.path.join(proj, "s1.jsonl"), [("s1", None)] * 3)
+            for n in range(5):
+                write_replies(os.path.join(proj, "s1", "subagents", "agent-{}.jsonl".format(n)),
+                              [("s1", "a{}".format(n))] * 2)
+            data = cu.collect(tmp, 7)
+        finally:
+            shutil.rmtree(tmp)
+        self.assertEqual(data["sessions"], 1)
+
+    def test_each_subagent_counts_its_own_depth(self):
+        tmp = tempfile.mkdtemp(prefix="cur-agents-")
+        try:
+            rows = [("s1", "a{}".format(n)) for n in range(6) for _ in range(10)]
+            write_replies(os.path.join(tmp, "p", "s1.jsonl"), rows)
+            data = cu.collect(tmp, 7)
+        finally:
+            shutil.rmtree(tmp)
+        deep = sum(b["n"] for band, b in data["turn_bands"].items() if band[0] > 10)
+        self.assertEqual(deep, 0)
+
+    def test_one_folder_elsewhere_keeps_home_projects_apart(self):
+        saved = cu.Path.home
+        try:
+            cu.Path.home = staticmethod(lambda: cu.Path("/zzroot/zzuser"))
+            paths = ["/zzroot/zzuser/Documents/A", "/zzroot/zzuser/Documents/B",
+                     "/zzroot/zzuser/code/C", "/Volumes/Ext/D"]
+            base = cu.choose_base(paths)
+            hb = cu.home_base_for(paths)
+            groups = {p: cu.group_for((p, ""), "x", base, hb)[0] for p in paths}
+        finally:
+            cu.Path.home = saved
+        self.assertEqual(groups["/zzroot/zzuser/Documents/A"], "Documents")
+        self.assertEqual(groups["/zzroot/zzuser/code/C"], "code")
+        self.assertNotIn("zzuser", "".join(groups.values()))
 
 
 if __name__ == "__main__":

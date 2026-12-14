@@ -466,6 +466,12 @@ def choose_base(paths):
         return base
 
 
+def home_base_for(paths):
+    """The shared folder of the projects inside home, or None with fewer than two."""
+    inside = [p for p in paths if p and any(_under(p, h) for h in _homes())]
+    return choose_base(inside) if len(inside) >= 2 else None
+
+
 def _homes():
     """The home folder as written and as stored on disk (they differ through a link)."""
     home = str(Path.home())
@@ -478,7 +484,7 @@ def _folder_name(path):
     return "~" if path in _homes() else os.path.basename(path)
 
 
-def group_for(resolved, encoded, base):
+def group_for(resolved, encoded, base, home_base=None):
     """(group name, child name) for one project."""
     path, extra = resolved
     if path is not None and extra:
@@ -509,9 +515,13 @@ def group_for(resolved, encoded, base):
     if base and _under(path, base):
         home = next((h for h in _homes() if _under(path, h)), None)
         if home and _under(home, base) and home != base:
-            # The base sits above the home folder: show the home folder as "~",
-            # never by its name (the user name).
-            segs = ["~"] + (os.path.relpath(path, home).split(os.sep) if path != home else [])
+            # The base sits above the home folder (a project lives outside it).
+            # Group home projects from their own shared folder, so they keep their
+            # real top folders, and never name the home folder (the user name).
+            hb = home_base if home_base and _under(path, home_base) else home
+            if path == hb and not extra:
+                return ("{} (unscoped)".format(_folder_name(hb)), _folder_name(hb))
+            segs = os.path.relpath(path, hb).split(os.sep) if path != hb else []
         else:
             segs = os.path.relpath(path, base).split(os.sep) if path != base else []
         if extra:
@@ -562,6 +572,14 @@ def week_start(d):
     return d - timedelta(days=(d.weekday() + 1) % 7)
 
 
+def reply_lane(proj, sid, obj):
+    """The conversation a reply belongs to: the main session, or one subagent in it."""
+    if not obj.get("isSidechain"):
+        return (proj, sid, None)
+    agent = obj.get("agentId")
+    return (proj, sid, agent if isinstance(agent, str) and agent else "subagent")
+
+
 def collect(claude_dir, days):
     cutoff = datetime.now(timezone.utc) - timedelta(days=days)
     files = glob.glob(os.path.join(claude_dir, "**", "*.jsonl"), recursive=True)
@@ -590,17 +608,19 @@ def collect(claude_dir, days):
     model_turns = defaultdict(int)
     turn_bands = {b: {"ctx": 0, "n": 0, "cost": 0.0} for b in TURN_BANDS}
     session_turns = defaultdict(int)                # file -> turns, for shape analysis
-    earlier_turns = defaultdict(int)                # (file, subagent?) -> replies before the window
-    lane_turns = defaultdict(int)                   # (file, subagent?) -> replies in the window
+    earlier_turns = defaultdict(int)                # reply_lane -> replies before the window
+    lane_turns = defaultdict(int)                   # reply_lane -> replies in the window
     session_cost = defaultdict(float)
     events = []                                     # (utc datetime, cost) per reply
 
     for f in files:
-        try:
-            rel = f.split(os.sep + "projects" + os.sep, 1)[1]
-            proj = rel.split(os.sep, 1)[0]
-        except IndexError:
-            proj = os.path.basename(os.path.dirname(f))
+        # <project>/<session>.jsonl, or <project>/<session>/subagents/<agent>.jsonl
+        rel = os.path.relpath(f, claude_dir)
+        proj = rel.split(os.sep, 1)[0] if os.sep in rel else os.path.basename(claude_dir)
+        # Subagent logs sit in <project>/<session>/subagents/: they belong to that session.
+        parts = rel.split(os.sep)
+        top = parts[1] if len(parts) > 1 else parts[0]
+        file_sid = top[:-len(".jsonl")] if top.endswith(".jsonl") else top
         try:
             fh = open(f, encoding="utf-8", errors="replace")
         except OSError:
@@ -630,7 +650,9 @@ def collect(claude_dir, days):
                     if not (mid and key in seen) and not str(msg.get("model") or "").startswith("<"):
                         if mid:
                             seen.add(key)
-                        earlier_turns[(f, bool(obj.get("isSidechain")))] += 1
+                        old_sid = obj.get("sessionId")
+                        old_sid = old_sid if isinstance(old_sid, str) and old_sid else file_sid
+                        earlier_turns[reply_lane(proj, old_sid, obj)] += 1
                     continue
                 mid = msg.get("id")
                 key = (mid, usage.get("output_tokens"))
@@ -693,7 +715,9 @@ def collect(claude_dir, days):
                 proj_day[proj][d] += cost
                 heat[((d.weekday() + 1) % 7, local.hour)] += cost
                 week_model[week_start(d)][model] += cost
-                proj_sessions[proj].add(f)
+                sid = obj.get("sessionId")
+                sid = sid if isinstance(sid, str) and sid else file_sid
+                proj_sessions[proj].add(sid)
                 responses += 1
 
                 model_turns[model] += 1
@@ -701,14 +725,14 @@ def collect(claude_dir, days):
                 if isinstance(obj.get("effort"), str) and obj["effort"]:
                     efforts[obj["effort"]] += 1
                 lane_cost["subagent" if obj.get("isSidechain") else "main"] += cost
-                session_turns[f] += 1
-                session_cost[f] += cost
+                session_turns[(proj, sid)] += 1
+                session_cost[(proj, sid)] += cost
                 events.append((dt, cost))
                 # Context = everything re-read or written this turn, minus output.
                 ctx = toks["cache_read"] + toks["cache_write"] + toks["input"]
                 # Depth within its own conversation: older logs keep subagent
                 # replies in the main session's file.
-                lane = (f, bool(obj.get("isSidechain")))
+                lane = reply_lane(proj, sid, obj)
                 lane_turns[lane] += 1
                 n = earlier_turns[lane] + lane_turns[lane]
                 for band in TURN_BANDS:
@@ -725,8 +749,9 @@ def collect(claude_dir, days):
     # ---- resolve project dirs to real paths, then fold into a folder tree ----
     encoded_names = list(proj_model)
     resolved = {p: resolve_project_path(p) for p in encoded_names}
-    base = choose_base([v[0] for v in resolved.values()
-                        if v[0] and not _is_scratch(v[0])])
+    real_paths = [v[0] for v in resolved.values() if v[0] and not _is_scratch(v[0])]
+    base = choose_base(real_paths)
+    home_base = home_base_for(real_paths)
 
     projects = []
     model_totals = defaultdict(lambda: {"tokens": 0, "cost": 0.0, "output": 0, "turns": 0})
@@ -746,7 +771,7 @@ def collect(claude_dir, days):
             model_totals[model]["output"] += toks["output"]
         if p_cost <= 0:
             continue
-        grp, child = group_for(resolved[proj], proj, base)
+        grp, child = group_for(resolved[proj], proj, base, home_base)
         projects.append({
             "group": grp,
             "child": child,
@@ -2378,7 +2403,7 @@ def build_html(data, days):
 
     method = "\n".join(
         '<div><span class="mk" aria-hidden="true">&#9656;</span><span>{}</span></div>'.format(esc(t)) for t in [
-            "{:,} replies from Claude across {:,} session logs. Each reply is counted once, "
+            "{:,} replies from Claude across {:,} sessions (subagents count as part of the session that started them). Each reply is counted once, "
             "even if it shows up more than once in a log.".format(
                 data["responses"], data["sessions"]),
             "Days and hours are in your local time.",
