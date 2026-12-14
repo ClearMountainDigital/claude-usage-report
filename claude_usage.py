@@ -302,11 +302,15 @@ def settings_for(claude_dir=None):
     conf = os.path.dirname(cd) if os.path.basename(cd) == "projects" else cd
     # A copied home folder keeps its settings beside .claude, as ~/.claude.json
     # sits beside ~/.claude. A CLAUDE_CONFIG_DIR-style folder keeps them inside.
-    settings = (os.path.join(os.path.dirname(conf), ".claude.json")
-                if os.path.basename(conf) == ".claude" else os.path.join(conf, ".claude.json"))
-    if os.path.dirname(settings) == os.path.realpath(home):
-        return None, False      # ~/.claude.json belongs to this computer's account
-    return settings, False
+    # A copied CLAUDE_CONFIG_DIR keeps them inside, whatever it is called.
+    inside = os.path.join(conf, ".claude.json")
+    places = ([os.path.join(os.path.dirname(conf), ".claude.json"), inside]
+              if os.path.basename(conf) == ".claude" else [inside])
+    # ~/.claude.json belongs to this computer's account, never to a copy.
+    places = [p for p in places if os.path.dirname(p) != os.path.realpath(home)]
+    if not places:
+        return None, False
+    return next((p for p in places if os.path.isfile(p)), places[0]), False
 
 
 def detect_plan(claude_dir=None):
@@ -741,6 +745,7 @@ def collect(claude_dir, days):
         except OSError:
             continue
         run = [0, False]    # subagent runs in this file, and whether the last line was one
+        file_seen = set()   # replies already counted toward depth in this file
         with fh:
             for line in fh:
                 try:
@@ -773,7 +778,11 @@ def collect(claude_dir, days):
                     key = (mid, usage.get("output_tokens"))
                     if str(msg.get("model") or "").startswith("<"):
                         continue
-                    earlier_turns[reply_lane(f, obj, run[0])] += 1
+                    # One reply can span several lines (thinking, text, tools)
+                    # with one id: it is one turn.
+                    if not (mid and key in file_seen):
+                        file_seen.add(key)
+                        earlier_turns[reply_lane(f, obj, run[0])] += 1
                     if not (mid and key in seen):
                         if mid:
                             seen.add(key)
@@ -788,11 +797,13 @@ def collect(claude_dir, days):
                 if mid and key in seen:
                     # A copy (a resumed session's log): not counted again, but it
                     # still sets how deep later replies in this file sit.
-                    if not str(msg.get("model") or "").startswith("<"):
+                    if not str(msg.get("model") or "").startswith("<") and key not in file_seen:
+                        file_seen.add(key)
                         lane_turns[reply_lane(f, obj, run[0])] += 1
                     continue
                 if mid:
                     seen.add(key)
+                    file_seen.add(key)
                 r = reply_price(msg, usage)
                 if r is None:
                     continue

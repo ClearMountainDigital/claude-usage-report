@@ -903,5 +903,54 @@ class EleventhReview(unittest.TestCase):
         self.assertEqual(cu.chart_gap(30), 4)
 
 
+class TwelfthReview(unittest.TestCase):
+    def test_one_reply_on_several_lines_is_one_turn(self):
+        # Claude Code logs one reply as thinking, text and tool lines that share
+        # its id and usage: 20 replies are 20 turns, not 60.
+        tmp = tempfile.mkdtemp(prefix="cur-lines-")
+        try:
+            now = datetime.now(timezone.utc)
+            d = os.path.join(tmp, "p")
+            os.makedirs(d)
+            with open(os.path.join(d, "s.jsonl"), "w", encoding="utf-8") as fh:
+                for i in range(20):
+                    for part in ("thinking", "text", "tool_use"):
+                        fh.write(json.dumps({
+                            "timestamp": (now - timedelta(minutes=60 - i)).isoformat()
+                            .replace("+00:00", "Z"),
+                            "message": {"id": "m{}".format(i), "model": "claude-opus-5-5",
+                                        "content": [{"type": part}],
+                                        "usage": {"input_tokens": 1, "output_tokens": 1}}})
+                                 + "\n")
+            data = cu.collect(tmp, 7)
+        finally:
+            shutil.rmtree(tmp)
+        bands = {band: b["n"] for band, b in data["turn_bands"].items()}
+        self.assertEqual(data["responses"], 20)
+        self.assertEqual(bands[(1, 10)], 10)
+        self.assertEqual(bands[(11, 25)], 10)
+
+    def test_copied_config_folder_named_dot_claude(self):
+        copy = os.path.realpath(tempfile.mkdtemp(prefix="cur-copy3-"))
+        saved_env = {k: os.environ.pop(k, None) for k in ENV_KEYS}
+        try:
+            os.makedirs(os.path.join(copy, ".claude", "projects"))
+            inside = os.path.join(copy, ".claude", ".claude.json")
+            with open(inside, "w", encoding="utf-8") as fh:
+                fh.write("{}")
+            only_inside = cu.settings_for(os.path.join(copy, ".claude"))[0]
+            beside = os.path.join(copy, ".claude.json")
+            with open(beside, "w", encoding="utf-8") as fh:
+                fh.write("{}")
+            both = cu.settings_for(os.path.join(copy, ".claude"))[0]
+        finally:
+            for k, v in saved_env.items():
+                if v is not None:
+                    os.environ[k] = v
+            shutil.rmtree(copy)
+        self.assertEqual(only_inside, inside)
+        self.assertEqual(both, beside)
+
+
 if __name__ == "__main__":
     unittest.main()
