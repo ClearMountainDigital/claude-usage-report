@@ -350,10 +350,25 @@ class SecondReview(unittest.TestCase):
             shutil.rmtree(tmp)
         self.assertEqual(data["responses"], 1)
 
-    def test_short_window_hides_seven_day_cells(self):
-        data = {"windows": cu.limit_windows([(datetime.now(timezone.utc), 1.0)]), "days": 2}
-        self.assertNotIn("7 days", cu.build_window_cells(data))
-        data["days"] = 30
+    def test_short_period_still_has_full_limit_periods(self):
+        # --days 2 reads the last 7 days for the 7-day figures, so they are never too low.
+        tmp = tempfile.mkdtemp(prefix="cur-short-")
+        try:
+            path = os.path.join(tmp, "p", "s.jsonl")
+            os.makedirs(os.path.dirname(path))
+            now = datetime.now(timezone.utc)
+            with open(path, "w", encoding="utf-8") as fh:
+                for i, when in enumerate((now - timedelta(days=5), now - timedelta(minutes=1))):
+                    fh.write(json.dumps({
+                        "timestamp": when.isoformat().replace("+00:00", "Z"),
+                        "message": {"id": "m{}".format(i), "model": "claude-opus-5-5",
+                                    "usage": {"input_tokens": 0, "output_tokens": 1_000_000}}})
+                             + "\n")
+            data = cu.collect(tmp, 2)
+        finally:
+            shutil.rmtree(tmp)
+        self.assertEqual(data["responses"], 1)
+        self.assertAlmostEqual(data["windows"]["seven_day"]["current"], 40.0)
         self.assertIn("7 days", cu.build_window_cells(data))
 
 
@@ -777,6 +792,61 @@ class NinthReview(unittest.TestCase):
                      "b": "/Volumes/Backup/Users/zzbob/x"}, home="/Users/zzme")
         self.assertNotIn("zzalice", shown(got))
         self.assertNotIn("zzbob", shown(got))
+
+
+class TenthReview(unittest.TestCase):
+    def settings(self, make, env=None):
+        home = os.path.realpath(tempfile.mkdtemp(prefix="cur-home6-"))
+        saved = cu.Path.home
+        saved_env = {k: os.environ.pop(k, None) for k in ENV_KEYS}
+        try:
+            cu.Path.home = staticmethod(lambda: cu.Path(home))
+            claude_dir = make(home)
+            os.environ.update({k: v.format(home=home) for k, v in (env or {}).items()})
+            return home, cu.settings_for(claude_dir)
+        finally:
+            cu.Path.home = saved
+            for k, v in saved_env.items():
+                os.environ.pop(k, None)
+                if v is not None:
+                    os.environ[k] = v
+            shutil.rmtree(home)
+
+    def test_linked_projects_folder_is_still_this_computers(self):
+        def make(home):
+            target = os.path.join(home, "synced-disk", "claude-projects")
+            os.makedirs(target)
+            os.makedirs(os.path.join(home, ".claude"))
+            os.symlink(target, os.path.join(home, ".claude", "projects"))
+            return os.path.join(home, ".claude", "projects")
+        home, (settings, local) = self.settings(make)
+        self.assertTrue(local)
+        self.assertEqual(settings, os.path.join(home, ".claude.json"))
+
+    def test_config_dir_set_to_dot_claude_uses_its_own_file(self):
+        def make(home):
+            os.makedirs(os.path.join(home, ".claude", "projects"))
+            return os.path.join(home, ".claude", "projects")
+        home, (settings, local) = self.settings(
+            make, env={"CLAUDE_CONFIG_DIR": "{home}/.claude"})
+        self.assertTrue(local)
+        self.assertEqual(settings, os.path.join(home, ".claude", ".claude.json"))
+
+    def test_dot_claude_reads_only_its_projects_folder(self):
+        tmp = tempfile.mkdtemp(prefix="cur-dot-")
+        try:
+            write_replies(os.path.join(tmp, "projects", "-a-one", "s.jsonl"), [("s", None)])
+            write_replies(os.path.join(tmp, "jobs", "x", "copy.jsonl"), [("t", None)] * 3)
+            saved = cu.resolve_project_path
+            cu.resolve_project_path = lambda encoded: (None, encoded)
+            try:
+                data = cu.collect(tmp, 7)
+            finally:
+                cu.resolve_project_path = saved
+        finally:
+            shutil.rmtree(tmp)
+        self.assertEqual(len(data["projects"]), 1)
+        self.assertEqual(data["responses"], 1)
 
 
 if __name__ == "__main__":

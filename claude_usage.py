@@ -278,51 +278,44 @@ def parse_reset(value):
     return None
 
 
-def _logs_are_local(claude_dir):
-    """True when the logs are this computer's own: ~/.claude or CLAUDE_CONFIG_DIR."""
-    if not claude_dir:
-        return True
-    cd = os.path.realpath(claude_dir)
-    dot = os.path.realpath(os.path.join(str(Path.home()), ".claude"))
-    env = os.environ.get("CLAUDE_CONFIG_DIR")
-    places = {dot, os.path.join(dot, "projects")}
-    if env:
-        e = os.path.realpath(os.path.expanduser(env))
-        places |= {e, os.path.join(e, "projects")}
-    return cd in places
+def settings_for(claude_dir=None):
+    """(settings file or None, whether the logs are this computer's own).
 
-
-def config_files(claude_dir=None):
-    """Where the settings file for these logs can be, best match first."""
+    Claude Code keeps its settings in $CLAUDE_CONFIG_DIR/.claude.json when that is
+    set, and in ~/.claude.json otherwise. Logs from either of those folders use
+    that file. Logs from anywhere else (a copy, another account) use only the
+    file that came with them, never this computer's.
+    """
     home = str(Path.home())
+    own = []
     env = os.environ.get("CLAUDE_CONFIG_DIR")
-    env_dir = os.path.expanduser(env) if env else None
-    if not _logs_are_local(claude_dir):
-        # Logs from anywhere else (a copy, another account) have only their own
-        # settings: never this computer's, which may be someone else's plan.
-        cd = os.path.realpath(claude_dir)
-        conf = os.path.dirname(cd) if os.path.basename(cd) == "projects" else cd
-        if conf == os.path.realpath(home):
-            return []       # ~/.claude.json belongs to this computer's account
-        return [os.path.join(conf, ".claude.json")]
-    cd = os.path.realpath(claude_dir) if claude_dir else None
-    dot = os.path.realpath(os.path.join(home, ".claude"))
-    if env_dir and (cd is None or not (cd == dot or cd.startswith(dot + os.sep))):
-        return [os.path.join(env_dir, ".claude.json")]
-    return [os.path.join(home, ".claude.json")]
+    if env:
+        e = os.path.expanduser(env)
+        own.append((e, os.path.join(e, ".claude.json")))
+    own.append((os.path.join(home, ".claude"), os.path.join(home, ".claude.json")))
+    if not claude_dir:
+        return own[0][1], True
+    cd = os.path.realpath(claude_dir)
+    for folder, settings in own:
+        if cd in (os.path.realpath(folder), os.path.realpath(os.path.join(folder, "projects"))):
+            return settings, True
+    conf = os.path.dirname(cd) if os.path.basename(cd) == "projects" else cd
+    if conf == os.path.realpath(home):
+        return None, False      # ~/.claude.json belongs to this computer's account
+    return os.path.join(conf, ".claude.json"), False
 
 
 def detect_plan(claude_dir=None):
     """Best-effort ('kind', 'label', utilization dict) for the account the logs came from."""
     plan = {"kind": "unknown", "label": "Billing unknown", "limits": [],
             "limits_age_h": None, "extra_usage": None}
+    settings, local = settings_for(claude_dir)
     # This shell's API key says nothing about logs copied from somewhere else.
-    api_key = os.environ.get("ANTHROPIC_API_KEY") if _logs_are_local(claude_dir) else None
+    api_key = os.environ.get("ANTHROPIC_API_KEY") if local else None
     try:
-        found = next((p for p in config_files(claude_dir) if os.path.isfile(p)), None)
-        if found is None:
+        if settings is None:
             raise OSError("no settings file")
-        with open(found, encoding="utf-8") as fh:
+        with open(settings, encoding="utf-8") as fh:
             cfg = json.load(fh)
     except (OSError, ValueError):
         if api_key:
@@ -642,6 +635,38 @@ def week_start(d):
     return d - timedelta(days=(d.weekday() + 1) % 7)
 
 
+def reply_price(msg, usage):
+    """(model, priced tokens, cost parts, cost, web searches, search fee, speed, geo)
+    for one reply, or None when it isn't a real, priced reply."""
+    model = msg.get("model") or "unknown"
+    if model.startswith("<"):  # skip synthetic placeholder entries
+        return None
+    model = canonical_model(model)
+    cache_write = usage.get("cache_creation_input_tokens", 0) or 0
+    split = usage.get("cache_creation") or {}
+    w1h = split.get("ephemeral_1h_input_tokens", 0) or 0
+    w5m = split.get("ephemeral_5m_input_tokens", 0) or 0
+    if w1h + w5m != cache_write:
+        # Older logs have no split: treat unaccounted writes as 5-minute.
+        w5m = max(cache_write - w1h, 0)
+    priced = {
+        "input": usage.get("input_tokens", 0) or 0,
+        "output": usage.get("output_tokens", 0) or 0,
+        "cache_write_5m": w5m,
+        "cache_write_1h": w1h,
+        "cache_read": usage.get("cache_read_input_tokens", 0) or 0,
+    }
+    if not any(priced.values()):
+        return None
+    speed, geo = usage.get("speed"), usage.get("inference_geo")
+    parts = request_cost_parts(model, priced, speed, geo)
+    cost = sum(parts.values())
+    searches = (usage.get("server_tool_use") or {}).get("web_search_requests") or 0
+    searches = searches if isinstance(searches, int) and searches > 0 else 0
+    fee = searches * WEB_SEARCH_PER_1K / 1000
+    return model, priced, parts, cost + fee, searches, fee, speed, geo
+
+
 def reply_lane(proj, sid, obj, run=0):
     """The conversation a reply belongs to: the main session, or one subagent in it.
 
@@ -658,6 +683,10 @@ def collect(claude_dir, days):
     # Whole days: from local midnight `days - 1` days ago up to now.
     since = datetime.now().astimezone().date() - timedelta(days=max(1, days) - 1)
     cutoff = datetime.combine(since, datetime.min.time()).astimezone().astimezone(timezone.utc)
+    limit_from = min(cutoff, datetime.now(timezone.utc) - timedelta(days=7))
+    if os.path.isdir(os.path.join(claude_dir, "projects")):
+        # Pointed at ~/.claude (or a copy): only projects/ holds the session logs.
+        claude_dir = os.path.join(claude_dir, "projects")
     files = glob.glob(os.path.join(claude_dir, "**", "*.jsonl"), recursive=True)
     if not files:
         return None
@@ -738,6 +767,11 @@ def collect(claude_dir, days):
                     if not (mid and key in seen) and not str(msg.get("model") or "").startswith("<"):
                         if mid:
                             seen.add(key)
+                        if dt >= limit_from:
+                            # The 5-hour and 7-day periods reach back past a short --days.
+                            r = reply_price(msg, usage)
+                            if r is not None:
+                                events.append((dt, r[3]))
                         old_sid = obj.get("sessionId")
                         old_sid = old_sid if isinstance(old_sid, str) and old_sid else file_sid
                         earlier_turns[reply_lane(proj, old_sid, obj, run[0])] += 1
@@ -748,33 +782,12 @@ def collect(claude_dir, days):
                     continue
                 if mid:
                     seen.add(key)
-                model = msg.get("model") or "unknown"
-                if model.startswith("<"):  # skip synthetic placeholder entries
+                r = reply_price(msg, usage)
+                if r is None:
                     continue
-                model = canonical_model(model)
-                cache_write = usage.get("cache_creation_input_tokens", 0) or 0
-                split = usage.get("cache_creation") or {}
-                w1h = split.get("ephemeral_1h_input_tokens", 0) or 0
-                w5m = split.get("ephemeral_5m_input_tokens", 0) or 0
-                if w1h + w5m != cache_write:
-                    # Older logs have no split: treat unaccounted writes as 5-minute.
-                    w5m = max(cache_write - w1h, 0)
-                priced = {
-                    "input": usage.get("input_tokens", 0) or 0,
-                    "output": usage.get("output_tokens", 0) or 0,
-                    "cache_write_5m": w5m,
-                    "cache_write_1h": w1h,
-                    "cache_read": usage.get("cache_read_input_tokens", 0) or 0,
-                }
-                if not any(priced.values()):
-                    continue
-                speed, geo = usage.get("speed"), usage.get("inference_geo")
-                parts = request_cost_parts(model, priced, speed, geo)
-                cost = sum(parts.values())
-                searches = (usage.get("server_tool_use") or {}).get("web_search_requests") or 0
-                if isinstance(searches, int) and searches > 0:
-                    fee = searches * WEB_SEARCH_PER_1K / 1000
-                    cost += fee
+                model, priced, parts, cost, searches, fee, speed, geo = r
+                w5m, w1h = priced["cache_write_5m"], priced["cache_write_1h"]
+                if searches:
                     web_searches += searches
                     web_search_cost += fee
                 toks = {
@@ -1755,8 +1768,6 @@ def build_window_cells(data):
         v = w.get(key)
         if not v:
             continue
-        if key == "seven_day" and data.get("days", 30) < 7:
-            continue        # fewer than 7 days were read: the figure would be too low
         cells.append(
             '<div class="lim"><div class="lim-l">Last {l}</div>'
             '<div class="lim-v">{c}</div><div class="lim-s">up to now</div></div>'
@@ -1822,10 +1833,6 @@ def build_plan_banner(plan, data):
                 'on this computer, so we worked out the same periods from your logs. '
                 'Type <code class="mono">/usage</code> in Claude Code to see your real '
                 'percentages.</p>')
-        if data.get("days", 30) < 7:
-            note += ('<p class="lim-note">The 7-day figures need at least 7 days of logs. '
-                     'Run the report with <code class="mono">--days 7</code> or more to '
-                     'see them.</p>')
         limits += ('<div class="limits"><div class="limits-hd">Your Use in Each Limit Period '
                    '<span>(at API prices)</span></div><div class="limits-row">{}</div>{}</div>'
                    .format(build_window_cells(data), note))
