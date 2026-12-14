@@ -1303,7 +1303,8 @@ def check_burstiness(data, a, plan):
 
 def check_context_tax(data, a, plan):
     tt = data["tt_cost"]
-    total = sum(tt.values()) or 1.0
+    # The same whole total as the card, web search fees included.
+    total = data.get("grand_cost") or sum(tt.values()) or 1.0
     tax = (tt.get("cache_read", 0) + tt.get("cache_write", 0)) / total
     if tax < 0.5:
         return None
@@ -1498,6 +1499,12 @@ def build_cadence(a):
     return "\n".join(bars), "\n".join(labels), pts, mean_y, ticks, notes_html
 
 
+def context_tax_pct(data):
+    """Percent of the whole total (web searches included) spent saving and re-reading."""
+    return safe_div(data["tt_cost"].get("cache_read", 0) + data["tt_cost"].get("cache_write", 0),
+                    data["grand_cost"]) * 100
+
+
 def build_comp_bars(data):
     tt_tokens, tt_cost = data["tt_tokens"], data["tt_cost"]
     tot_tok = sum(tt_tokens.values())
@@ -1517,8 +1524,14 @@ def build_comp_bars(data):
                         TOKEN_LABELS[k], fmt(vals.get(k, 0)), fmt_pct(share)))))
         return "".join(out)
 
+    fees = data.get("web_search_cost", 0.0)
+    # The bar shows the four kinds of tokens. Web search fees aren't tokens, so the
+    # total says how much of it they were.
+    cost_total = (fmt_cost(tot_cost) if fees <= 0 else
+                  "{} ({} on tokens, {} on web searches)".format(
+                      fmt_cost(tot_cost + fees), fmt_cost(tot_cost), fmt_cost(fees)))
     rows = [("By number of tokens", fmt_tokens(tot_tok) + " tokens", segs(tt_tokens, tot_tok, fmt_tokens)),
-            ("By cost", fmt_cost(tot_cost), segs(tt_cost, tot_cost, fmt_cost))]
+            ("By cost", cost_total, segs(tt_cost, tot_cost, fmt_cost))]
     return "\n".join(
         '<div class="comp"><div class="comp-hd"><div class="comp-t">{t}</div>'
         '<div class="comp-n">{n}</div></div><div class="comp-bar">{s}</div></div>'
@@ -2538,9 +2551,7 @@ def build_html(data, days):
     order = sorted(data["model_totals"], key=lambda m: -data["model_totals"][m]["cost"])
     mcolor = {m: "var(--mc{})".format(i % N_MODEL_COLORS) for i, m in enumerate(order)}
 
-    tot_cost = sum(data["tt_cost"].values()) or 1.0
-    context_tax = (data["tt_cost"].get("cache_read", 0) +
-                   data["tt_cost"].get("cache_write", 0)) / tot_cost * 100
+    context_tax = context_tax_pct(data)
     would_be = data["grand_cost"] + data["cache_saved"]
     cache_pct = safe_div(data["cache_saved"], would_be) * 100
 

@@ -1039,5 +1039,26 @@ class FourteenthReview(unittest.TestCase):
         self.assertEqual(settings, os.path.join(home, ".claude.json"))
 
 
+class FifteenthReview(unittest.TestCase):
+    def data(self):
+        return {"tt_tokens": {"input": 1, "output": 1, "cache_write": 1, "cache_read": 1},
+                "tt_cost": {"input": 100.0, "output": 100.0, "cache_write": 100.0,
+                            "cache_read": 200.0},
+                "grand_cost": 520.0, "web_searches": 2000, "web_search_cost": 20.0}
+
+    def test_re_reading_share_uses_the_whole_total(self):
+        # $300 of $520 went on saving and re-reading: 57.7%, not 60% of the tokens alone.
+        self.assertAlmostEqual(cu.context_tax_pct(self.data()), 300 / 520 * 100)
+
+    def test_re_reading_advice_matches_the_card(self):
+        f = cu.check_context_tax(self.data(), {}, {})
+        self.assertIn(cu.fmt_pct(300 / 520 * 100), f.stat)
+
+    def test_cost_bar_names_the_search_fees(self):
+        bars = cu.build_comp_bars(self.data())
+        self.assertIn("$520.00", bars)
+        self.assertIn("$20.00", bars)
+
+
 if __name__ == "__main__":
     unittest.main()
