@@ -281,8 +281,12 @@ def config_files(claude_dir=None):
     """Where Claude Code's settings file can be, best match first."""
     out = []
     if claude_dir:
-        # Beside the projects folder the logs came from ($CLAUDE_CONFIG_DIR/.claude.json)
-        out.append(os.path.join(os.path.dirname(os.path.abspath(claude_dir)), ".claude.json"))
+        # Logs from a config folder other than ~/.claude (CLAUDE_CONFIG_DIR, or a
+        # copy of one) have their settings file beside them. In ~/.claude itself,
+        # Claude Code keeps it in the home folder instead.
+        parent = os.path.realpath(os.path.dirname(os.path.abspath(claude_dir)))
+        if parent != os.path.realpath(os.path.join(str(Path.home()), ".claude")):
+            out.append(os.path.join(parent, ".claude.json"))
     if os.environ.get("CLAUDE_CONFIG_DIR"):
         out.append(os.path.join(os.path.expanduser(os.environ["CLAUDE_CONFIG_DIR"]),
                                 ".claude.json"))
@@ -1667,6 +1671,8 @@ def week_label(week, since, last_day):
     """A week's dates, cut to the part inside the period."""
     start = max(week, since)
     end = min(week + timedelta(days=6), last_day)
+    if start == end:
+        return fmt_day(start)
     return ("{} – {}".format(fmt_day(start), end.day) if start.month == end.month
             else "{} – {}".format(fmt_day(start), fmt_day(end)))
 

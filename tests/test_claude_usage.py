@@ -629,5 +629,31 @@ class SeventhReview(unittest.TestCase):
         self.assertEqual(from_logs["kind"], "other")
 
 
+class SeventhReviewFollowUp(unittest.TestCase):
+    def test_stray_file_in_dot_claude_does_not_hide_the_plan(self):
+        # Without CLAUDE_CONFIG_DIR, Claude Code keeps its settings in ~/.claude.json.
+        # A leftover ~/.claude/.claude.json must not win over it.
+        home = tempfile.mkdtemp(prefix="cur-home3-")
+        saved_home, saved_env = cu.Path.home, os.environ.pop("CLAUDE_CONFIG_DIR", None)
+        try:
+            os.makedirs(os.path.join(home, ".claude", "projects"))
+            with open(os.path.join(home, ".claude.json"), "w", encoding="utf-8") as fh:
+                json.dump({"oauthAccount": {"billingType": "stripe_subscription"}}, fh)
+            with open(os.path.join(home, ".claude", ".claude.json"), "w", encoding="utf-8") as fh:
+                json.dump({"leftover": True}, fh)
+            cu.Path.home = staticmethod(lambda: cu.Path(home))
+            plan = cu.detect_plan(os.path.join(home, ".claude", "projects"))
+        finally:
+            cu.Path.home = saved_home
+            if saved_env is not None:
+                os.environ["CLAUDE_CONFIG_DIR"] = saved_env
+            shutil.rmtree(home)
+        self.assertEqual(plan["kind"], "subscription")
+
+    def test_one_day_week_label(self):
+        d = datetime(2026, 12, 13).date()
+        self.assertEqual(cu.week_label(d, d, d), cu.fmt_day(d))
+
+
 if __name__ == "__main__":
     unittest.main()
