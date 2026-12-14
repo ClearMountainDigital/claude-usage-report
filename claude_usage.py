@@ -1001,6 +1001,10 @@ def analyse(data):
         "rate7": rate7,
         "pace": rate7 * 30,
         "idle": sum(1 for v in full if v == 0),
+        "full_days": len(full),
+        # Cost per full day in the second half of the period.
+        "late_rate": safe_div(sum(full[half:]), len(full[half:])),
+        "late_days": len(full[half:]),
         "active_days": len(active),
         "first_half": first_half,
         "last_half": last_half,
@@ -1307,9 +1311,9 @@ def check_burstiness(data, a, plan):
     return Finding(
         "burst", "low", "Your Use Comes in Bursts",
         "Your busiest day cost {}, {} an average day, and you didn't use Claude Code "
-        "on {} of {} days".format(
+        "on {} of {} full days".format(
             fmt_cost(a["max_day"]), fmt_mult(a["max_day"] / a["mean"]),
-            a["idle"], len(a["daily"])),
+            a["idle"], a["full_days"]),
         "Limits refill over a rolling period, so one heavy day can hit a limit even "
         "when your average is fine. Spreading the work out makes the same total fit "
         "more easily.",
@@ -1405,18 +1409,17 @@ def build_facts(a, data, n_models):
 
 
 def build_pace_rows(a):
-    n = len(a["daily"])
-    late = n - a["half"]
+    late, rate = a["late_days"], a["late_rate"]
     rows = [
         ("An average day", fmt_cost(a["mean"]), "var(--heading)"),
         ("A day in the last 7", ("\u25b2 " if a["rate7"] > a["mean"] else "\u25bc ")
          + fmt_cost(a["rate7"]),
          "var(--neg)" if a["rate7"] > a["mean"] else "var(--pos)"),
-        ("A month like the last {} days".format(late),
-         ("\u25b2 " if safe_div(a["last_half"], late) > a["mean"] else "\u25bc ")
-         + fmt_cost0(safe_div(a["last_half"], late) * 30),
-         "var(--neg)" if safe_div(a["last_half"], late) > a["mean"] else "var(--pos)"),
-        ("Days you didn't use it", "{} of {}".format(a["idle"], n), "var(--body)"),
+        ("A month like the last {} full days".format(late),
+         ("\u25b2 " if rate > a["mean"] else "\u25bc ") + fmt_cost0(rate * 30),
+         "var(--neg)" if rate > a["mean"] else "var(--pos)"),
+        ("Days you didn't use it", "{} of {} full days".format(a["idle"], a["full_days"]),
+         "var(--body)"),
     ]
     return "\n".join(
         '<div class="pace-row"><div class="pace-l">{l}</div>'
@@ -1495,9 +1498,9 @@ def build_cadence(a):
     before = daily[max(0, a["peak_i"] - 7):a["peak_i"]]
     prior = safe_div(sum(before), len(before))
     notes = [
-        "You didn't use Claude Code on {} of the {} days. On the days you did, the "
-        "average was {}.".format(
-            a["idle"], n, fmt_cost(safe_div(a["mean"] * n, a["active_days"]))),
+        "You didn't use Claude Code on {} of the {} full days. On the days you did, "
+        "the average was {}.".format(
+            a["idle"], a["full_days"], fmt_cost(safe_div(a["mean"] * n, a["active_days"]))),
         ("Your busiest day cost {}. That's {} an average day, and {} the average of "
          "the 7 days before it.".format(
              fmt_cost(a["max_day"]), fmt_mult(safe_div(a["max_day"], a["mean"], 0)),

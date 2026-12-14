@@ -1081,6 +1081,11 @@ class SixteenthReview(unittest.TestCase):
         by_day = {d: 10.0 for d in span[:-1]}
         self.assertAlmostEqual(cu.week_change(by_day, span, span[0]), 0.0)
 
+    def test_pace_rows_use_full_days(self):
+        rows = cu.build_pace_rows(cu.analyse(by_day_data([10.0] * 20 + [0.0])))
+        self.assertIn("$300", rows)          # a month like the last full days
+        self.assertIn("0 of 20", rows)       # days without use, out of full days
+
     def test_stray_file_does_not_merge_projects(self):
         tmp = tempfile.mkdtemp(prefix="cur-stray-")
         try:
