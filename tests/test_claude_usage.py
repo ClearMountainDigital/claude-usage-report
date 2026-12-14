@@ -715,5 +715,69 @@ class EighthReview(unittest.TestCase):
         self.assertEqual(again["kind"], "unknown")
 
 
+class NinthReview(unittest.TestCase):
+    def test_period_starts_at_midnight(self):
+        # A reply on the day before the period must not count, or the period
+        # gains a day and its first week label runs backwards.
+        tmp = tempfile.mkdtemp(prefix="cur-midnight-")
+        try:
+            today = datetime.now().astimezone().date()
+            first = today - timedelta(days=2)
+            before = (datetime.combine(first, datetime.min.time()).astimezone()
+                      - timedelta(minutes=1))
+            after = datetime.combine(first, datetime.min.time()).astimezone() + timedelta(minutes=1)
+            path = os.path.join(tmp, "p", "s.jsonl")
+            os.makedirs(os.path.dirname(path))
+            with open(path, "w", encoding="utf-8") as fh:
+                for i, when in enumerate((before, after)):
+                    fh.write(json.dumps({
+                        "timestamp": when.astimezone(timezone.utc).isoformat()
+                        .replace("+00:00", "Z"),
+                        "message": {"id": "m{}".format(i), "model": "claude-opus-5-5",
+                                    "usage": {"input_tokens": 1, "output_tokens": 1}}}) + "\n")
+            data = cu.collect(tmp, 3)
+        finally:
+            shutil.rmtree(tmp)
+        self.assertEqual(data["since"], first)
+        self.assertEqual(data["responses"], 1)
+        self.assertEqual(min(data["by_day"]), first)
+
+    def run_plan(self, claude_dir_name, env=None):
+        home = tempfile.mkdtemp(prefix="cur-home5-")
+        saved = cu.Path.home
+        saved_env = {k: os.environ.pop(k, None) for k in ENV_KEYS}
+        os.environ.update(env or {})
+        try:
+            with open(os.path.join(home, ".claude.json"), "w", encoding="utf-8") as fh:
+                json.dump({"oauthAccount": {"billingType": "stripe_subscription"}}, fh)
+            os.makedirs(os.path.join(home, claude_dir_name))
+            cu.Path.home = staticmethod(lambda: cu.Path(home))
+            return cu.detect_plan(os.path.join(home, claude_dir_name))
+        finally:
+            cu.Path.home = saved
+            for k, v in saved_env.items():
+                os.environ.pop(k, None)
+                if v is not None:
+                    os.environ[k] = v
+            shutil.rmtree(home)
+
+    def test_other_folders_in_home_do_not_borrow_this_computers_plan(self):
+        self.assertEqual(self.run_plan(".claude-work")["kind"], "unknown")
+        self.assertEqual(self.run_plan("projects")["kind"], "unknown")
+        # nor this shell's API key
+        plan = self.run_plan(".claude-work", env={"ANTHROPIC_API_KEY": "test-not-a-key"})
+        self.assertEqual(plan["kind"], "unknown")
+        self.assertFalse(plan.get("api_key_set"))
+        # the usual folder still reads ~/.claude.json
+        self.assertEqual(self.run_plan(os.path.join(".claude", "projects"))["kind"],
+                         "subscription")
+
+    def test_home_folders_on_other_disks_are_hidden(self):
+        got = names({"a": "/mnt/c/Users/zzalice/code/app",
+                     "b": "/Volumes/Backup/Users/zzbob/x"}, home="/Users/zzme")
+        self.assertNotIn("zzalice", shown(got))
+        self.assertNotIn("zzbob", shown(got))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -278,27 +278,46 @@ def parse_reset(value):
     return None
 
 
+def _logs_are_local(claude_dir):
+    """True when the logs are this computer's own: ~/.claude or CLAUDE_CONFIG_DIR."""
+    if not claude_dir:
+        return True
+    cd = os.path.realpath(claude_dir)
+    dot = os.path.realpath(os.path.join(str(Path.home()), ".claude"))
+    env = os.environ.get("CLAUDE_CONFIG_DIR")
+    places = {dot, os.path.join(dot, "projects")}
+    if env:
+        e = os.path.realpath(os.path.expanduser(env))
+        places |= {e, os.path.join(e, "projects")}
+    return cd in places
+
+
 def config_files(claude_dir=None):
-    """Where Claude Code's settings file can be, best match first."""
-    home_file = os.path.join(str(Path.home()), ".claude.json")
+    """Where the settings file for these logs can be, best match first."""
+    home = str(Path.home())
     env = os.environ.get("CLAUDE_CONFIG_DIR")
     env_dir = os.path.expanduser(env) if env else None
-    if claude_dir:
-        parent = os.path.realpath(os.path.dirname(os.path.abspath(claude_dir)))
-        if parent == os.path.realpath(os.path.join(str(Path.home()), ".claude")):
-            return [home_file]      # ~/.claude keeps its settings in the home folder
-        if env_dir and parent == os.path.realpath(env_dir):
-            return [os.path.join(env_dir, ".claude.json")]
+    if not _logs_are_local(claude_dir):
         # Logs from anywhere else (a copy, another account) have only their own
         # settings: never this computer's, which may be someone else's plan.
-        return [os.path.join(parent, ".claude.json")]
-    return [os.path.join(env_dir, ".claude.json")] if env_dir else [home_file]
+        cd = os.path.realpath(claude_dir)
+        conf = os.path.dirname(cd) if os.path.basename(cd) == "projects" else cd
+        if conf == os.path.realpath(home):
+            return []       # ~/.claude.json belongs to this computer's account
+        return [os.path.join(conf, ".claude.json")]
+    cd = os.path.realpath(claude_dir) if claude_dir else None
+    dot = os.path.realpath(os.path.join(home, ".claude"))
+    if env_dir and (cd is None or not (cd == dot or cd.startswith(dot + os.sep))):
+        return [os.path.join(env_dir, ".claude.json")]
+    return [os.path.join(home, ".claude.json")]
 
 
 def detect_plan(claude_dir=None):
     """Best-effort ('kind', 'label', utilization dict) for the account the logs came from."""
     plan = {"kind": "unknown", "label": "Billing unknown", "limits": [],
             "limits_age_h": None, "extra_usage": None}
+    # This shell's API key says nothing about logs copied from somewhere else.
+    api_key = os.environ.get("ANTHROPIC_API_KEY") if _logs_are_local(claude_dir) else None
     try:
         found = next((p for p in config_files(claude_dir) if os.path.isfile(p)), None)
         if found is None:
@@ -306,7 +325,7 @@ def detect_plan(claude_dir=None):
         with open(found, encoding="utf-8") as fh:
             cfg = json.load(fh)
     except (OSError, ValueError):
-        if os.environ.get("ANTHROPIC_API_KEY"):
+        if api_key:
             plan.update(kind="api", label="API key")
         return plan
 
@@ -322,10 +341,10 @@ def detect_plan(claude_dir=None):
         plan["kind"], plan["label"] = "subscription", "Claude subscription"
     elif billing:
         plan["kind"], plan["label"] = "other", billing.replace("_", " ").title()
-    elif os.environ.get("ANTHROPIC_API_KEY"):
+    elif api_key:
         plan.update(kind="api", label="API key")
     # A key set beside a subscription means some work may be billed per token.
-    plan["api_key_set"] = plan["kind"] != "api" and bool(os.environ.get("ANTHROPIC_API_KEY"))
+    plan["api_key_set"] = plan["kind"] != "api" and bool(api_key)
 
     cached = as_dict(cfg.get("cachedUsageUtilization"))
     util = as_dict(cached.get("utilization"))
@@ -500,7 +519,8 @@ def _homes():
 # Any user's home folder, on any system: /Users/<name>, /home/<name>,
 # C:/Users/<name> and the like. The name is the user name, so it is never shown.
 HOME_ROOT_RE = re.compile(
-    r"^(?:/(?:Users|home|usr/home|var/home|export/home)/[^/]+|/root"
+    r"^(?:(?:/mnt/[A-Za-z]|/Volumes/[^/]+)?/(?:Users|home|usr/home|var/home|export/home)/[^/]+"
+    r"|/root"
     r"|[A-Za-z]:/(?:Users|Documents and Settings)/[^/]+)(?=/|$)", re.IGNORECASE)
 
 
@@ -635,7 +655,9 @@ def reply_lane(proj, sid, obj, run=0):
 
 
 def collect(claude_dir, days):
-    cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+    # Whole days: from local midnight `days - 1` days ago up to now.
+    since = datetime.now().astimezone().date() - timedelta(days=max(1, days) - 1)
+    cutoff = datetime.combine(since, datetime.min.time()).astimezone().astimezone(timezone.utc)
     files = glob.glob(os.path.join(claude_dir, "**", "*.jsonl"), recursive=True)
     if not files:
         return None
@@ -867,7 +889,7 @@ def collect(claude_dir, days):
         "web_searches": web_searches,
         "windows": limit_windows(events),
         "days": days,
-        "since": (cutoff.astimezone() + timedelta(days=1)).date(),
+        "since": since,
         "claude_dir": claude_dir,
         "web_search_cost": web_search_cost,
         "grand_cost": grand_cost,
