@@ -159,14 +159,23 @@ Rates change. They live in one dict at the top of [`claude_usage.py`](claude_usa
 
 ```python
 RATES = {
-    "claude-opus-5":    (5.0, 25.0),   # (input, output)
-    "claude-sonnet-5":  (2.0, 10.0),   # intro pricing through 2026-08-31
-    "claude-haiku-4-5": (1.0, 5.0),
+    # (input, 5-min cache write, 1-hour cache write, cache read, output)
+    "claude-opus-5-5":   (4.0, 5.0,  8.0,  0.20, 20.0),
+    "claude-fable-5-2":  (8.0, 10.0, 16.0, 0.20, 40.0),
+    "claude-sonnet-5-5": (2.0, 2.50, 4.0,  0.10, 10.0),
     # ...
 }
 ```
 
-Cache writes bill at 1.25× input (the 5-minute-TTL rate Claude Code uses); cache reads at 0.1× input. Models missing from the table fall back to Opus-tier pricing and are marked `(default)` in the report footer — add a row when a new model ships.
+Each row copies all five prices from the [published price list](https://platform.claude.com/docs/en/about-claude/pricing), because cache reads are not one multiplier: 0.025× input on Fable 5.1–5.2, 0.05× on Opus 5.5 and Sonnet 5.5, 0.1× on the rest. Claude Code writes both 5-minute and 1-hour cache entries; the logs say which, and each is priced at its own rate (1.25× and 2× input).
+
+Every reply is priced on its own, so these per-request prices also apply:
+
+- **Fast mode** (`speed: "fast"` in the log) uses the fast-mode input and output prices, with the cache ratios on top.
+- **US-only processing** (`inference_geo: "us"`) costs 1.1× on every token type.
+- **Claude Haiku 5.5** charges its higher prices when a request's prompt is over 100,000 tokens.
+
+Web search fees ($10 per 1,000 searches) are not included. Models missing from the table are priced as Opus 5.5 and marked `(default)` in the report footer — add a row when a new model ships. Dated snapshot ids (`claude-haiku-4-5-20251001`) match their base row.
 
 > [!TIP]
 > Cache reads usually dominate raw token volume (Claude Code re-feeds conversation context from the prompt cache every turn) but are the cheapest component by far. If your headline token count looks enormous next to the dollar figure, that's why.
