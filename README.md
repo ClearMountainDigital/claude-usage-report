@@ -175,7 +175,7 @@ Every reply is priced on its own, so these per-request prices also apply:
 - **US-only processing** (`inference_geo: "us"`) costs 1.1× on every token type.
 - **Claude Haiku 5.5** charges its higher prices when a request's prompt is over 100,000 tokens.
 
-Web search fees ($10 per 1,000 searches) are not included. Models missing from the table are priced as Opus 5.5 and marked `(default)` in the report footer — add a row when a new model ships. Dated snapshot ids (`claude-haiku-4-5-20251001`) match their base row.
+Web search is billed at $10 per 1,000 searches, from the count each reply records. Models missing from the table are priced as Opus 5.5 and marked `(default)` in the report footer — add a row when a new model ships. Dated snapshot ids (`claude-haiku-4-5-20251001`) match their base row.
 
 > [!TIP]
 > Cache reads usually dominate raw token volume (Claude Code re-feeds conversation context from the prompt cache every turn) but are the cheapest component by far. If your headline token count looks enormous next to the dollar figure, that's why.

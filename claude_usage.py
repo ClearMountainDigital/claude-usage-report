@@ -78,6 +78,8 @@ FAST_RATES = {
 }
 # US-only processing (inference_geo "us") costs 1.1x on every token type.
 US_GEO_MULT = 1.1
+# Web search is billed per search on top of tokens.
+WEB_SEARCH_PER_1K = 10.0
 # Models missing from the table are priced as the current default model and
 # marked "(default)" in the report footer. Add a row when a new model ships.
 DEFAULT_MODEL = "claude-opus-5-5"
@@ -448,6 +450,33 @@ def group_for(resolved, encoded, base):
 # Aggregation
 # ---------------------------------------------------------------------------
 
+LIMIT_WINDOWS = (("five_hour", timedelta(hours=5)), ("seven_day", timedelta(days=7)))
+
+
+def limit_windows(events, now=None):
+    """Usage measured over the same windows Claude's plan limits use.
+
+    For each window: cost in the window ending now, and the heaviest such
+    window anywhere in the data (its cost and start time). Two pointers over
+    the replies sorted by time keep this linear.
+    """
+    now = now or datetime.now(timezone.utc)
+    ev = sorted(events, key=lambda e: e[0])
+    out = {}
+    for key, span in LIMIT_WINDOWS:
+        current = sum(c for t, c in ev if t > now - span)
+        best, best_start, total, lo = 0.0, None, 0.0, 0
+        for hi in range(len(ev)):
+            total += ev[hi][1]
+            while ev[hi][0] - ev[lo][0] >= span:
+                total -= ev[lo][1]
+                lo += 1
+            if total > best:
+                best, best_start = total, ev[lo][0]
+        out[key] = {"current": current, "peak": best, "peak_start": best_start}
+    return out
+
+
 def week_start(d):
     """Sunday that begins the calendar week containing date d."""
     return d - timedelta(days=(d.weekday() + 1) % 7)
@@ -468,6 +497,8 @@ def collect(claude_dir, days):
     tt_tokens = defaultdict(int)
     tt_cost = defaultdict(float)
     cache_saved = 0.0
+    web_searches = 0
+    web_search_cost = 0.0
     seen = set()
     responses = 0
 
@@ -479,6 +510,7 @@ def collect(claude_dir, days):
     turn_bands = {b: {"ctx": 0, "n": 0, "cost": 0.0} for b in TURN_BANDS}
     session_turns = defaultdict(int)                # file -> turns, for shape analysis
     session_cost = defaultdict(float)
+    events = []                                     # (utc datetime, cost) per reply
 
     for f in files:
         try:
@@ -538,6 +570,12 @@ def collect(claude_dir, days):
                 speed, geo = usage.get("speed"), usage.get("inference_geo")
                 parts = request_cost_parts(model, priced, speed, geo)
                 cost = sum(parts.values())
+                searches = (usage.get("server_tool_use") or {}).get("web_search_requests") or 0
+                if isinstance(searches, int) and searches > 0:
+                    fee = searches * WEB_SEARCH_PER_1K / 1000
+                    cost += fee
+                    web_searches += searches
+                    web_search_cost += fee
                 toks = {
                     "input": priced["input"],
                     "output": priced["output"],
@@ -570,6 +608,7 @@ def collect(claude_dir, days):
                 lane_cost["subagent" if obj.get("isSidechain") else "main"] += cost
                 session_turns[f] += 1
                 session_cost[f] += cost
+                events.append((dt, cost))
                 # Context = everything re-read or written this turn, minus output.
                 ctx = toks["cache_read"] + toks["cache_write"] + toks["input"]
                 n = session_turns[f]
@@ -638,6 +677,9 @@ def collect(claude_dir, days):
         "tt_tokens": dict(tt_tokens),
         "tt_cost": dict(tt_cost),
         "cache_saved": cache_saved,
+        "web_searches": web_searches,
+        "windows": limit_windows(events),
+        "web_search_cost": web_search_cost,
         "grand_cost": grand_cost,
         "grand_tokens": grand_tok,
         "responses": responses,
@@ -1403,13 +1445,44 @@ SEV = {"high": ("var(--neg)", "Act on this"), "medium": ("var(--accent)", "Worth
        "low": ("var(--muted)", "Good to know"), "good": ("var(--pos)", "Healthy")}
 
 
+def fmt_when(dt):
+    """Local 'Dec 12, 14:00' for a UTC datetime."""
+    local = dt.astimezone()
+    return "{} {}, {:02d}:{:02d}".format(MONTHS[local.month - 1], local.day, local.hour, local.minute)
+
+
+def build_window_cells(data):
+    """The plan-limit windows measured from the logs, in API-equivalent dollars."""
+    w = data.get("windows") or {}
+    cells = []
+    for key, label in (("five_hour", "5 hours"), ("seven_day", "7 days")):
+        v = w.get(key)
+        if not v:
+            continue
+        cells.append(
+            '<div class="lim"><div class="lim-l">Last {l}</div>'
+            '<div class="lim-v">{c}</div><div class="lim-s">ending now</div></div>'
+            .format(l=label, c=fmt_cost(v["current"])))
+        if v["peak_start"] is not None:
+            cells.append(
+                '<div class="lim"><div class="lim-l">Heaviest {l}</div>'
+                '<div class="lim-v">{c}</div><div class="lim-s">from {t}</div></div>'
+                .format(l=label, c=fmt_cost(v["peak"]), t=esc(fmt_when(v["peak_start"]))))
+    return "".join(cells)
+
+
 def build_plan_banner(plan, data):
-    """Explain what the dollar figures mean for *this* reader's billing."""
+    """Explain what the dollar figures mean for *this* reader's billing.
+
+    On a subscription the limits decide whether work stops, so they come first:
+    real percentages when Claude Code has stored them, otherwise the same
+    5-hour and 7-day windows measured from the logs.
+    """
     if plan["kind"] == "subscription":
-        lede = ("You're on a <b>Claude subscription</b>, so the dollars below are "
-                "<b>not a bill</b> — you already paid a flat fee. Read them as a "
-                "measure of how fast you consume your usage limits: the same number "
-                "that decides whether you hit a ceiling mid-task.")
+        lede = ("You're on a <b>Claude subscription</b>. Your plan limits decide when "
+                "work stops, so they come first. The dollar figures on this page are "
+                "<b>not a bill</b>: they show what the same work would cost at API "
+                "prices, which tracks how fast you use your limits.")
     elif plan["kind"] == "api":
         lede = ("You're on <b>API billing</b>, so these figures approximate real "
                 "charges — list prices applied to local token counts. Your invoice "
@@ -1424,19 +1497,29 @@ def build_plan_banner(plan, data):
         cells = []
         for l in plan["limits"]:
             pct = max(0.0, min(100.0, l["pct"]))
-            col = ("var(--neg)" if pct >= 75 else
-                   "var(--accent)" if pct >= 40 else "var(--pos)")
+            band, col = (("high", "var(--neg)") if pct >= 75 else
+                         ("medium", "var(--accent)") if pct >= 40 else ("low", "var(--pos)"))
             cells.append(
                 '<div class="lim"><div class="lim-l">{l}</div>'
-                '<div class="lim-v" style="color:{c}">{p:.0f}%</div>'
-                '<div class="lim-track"><div style="width:{p:.0f}%;background:{c}"></div></div>'
-                '</div>'.format(l=esc(l["label"]), c=col, p=pct))
+                '<div class="lim-v">{p:.0f}% <span class="lim-s">used ({b})</span></div>'
+                '<div class="lim-track" role="img" aria-label="{p:.0f}% used">'
+                '<div style="width:{p:.0f}%;background:{c}"></div></div>'
+                '</div>'.format(l=esc(l["label"]), c=col, p=pct, b=band))
         age = plan["limits_age_h"]
         stamp = ("as of {:.0f}h ago".format(age) if age and age >= 1
                  else "just now" if age is not None else "cached")
-        limits = ('<div class="limits"><div class="limits-hd">Actual limit use '
+        limits = ('<div class="limits"><div class="limits-hd">Plan limit use '
                   '<span>({})</span></div><div class="limits-row">{}</div></div>'
                   .format(esc(stamp), "".join(cells)))
+    if plan["kind"] == "subscription":
+        note = ("" if plan["limits"] else
+                '<p class="lim-note">Claude Code doesn&rsquo;t store your limit percentages '
+                'on this computer, so this measures the same windows from your logs. '
+                'The <code class="mono">/usage</code> command in Claude Code shows the real '
+                'percentages.</p>')
+        limits += ('<div class="limits"><div class="limits-hd">Usage in your limit windows '
+                   '<span>(API-equivalent)</span></div><div class="limits-row">{}</div>{}</div>'
+                   .format(build_window_cells(data), note))
     return ('<div class="plan"><div class="plan-tag">{}</div>'
             '<div class="plan-body"><p>{}</p>{}</div></div>'
             .format(esc(plan["label"]), lede, limits))
@@ -1796,6 +1879,8 @@ section{margin:76px 0 0}
 .lim-l{font-size:11.5px;color:var(--muted)}
 .lim-v{font-family:var(--mono);font-size:19px;font-weight:600;font-variant-numeric:tabular-nums;
   letter-spacing:-.02em;margin-top:2px}
+.lim-s{font-size:12px;color:var(--muted);font-weight:400;font-family:inherit}
+.lim-note{margin:10px 0 0;font-size:13px;color:var(--muted);max-width:68ch}
 .lim-track{height:5px;border-radius:3px;background:var(--line2);overflow:hidden;margin-top:6px}
 .lim-track div{height:100%;border-radius:3px}
 
@@ -2026,7 +2111,7 @@ footer{margin:80px 0 0;padding-top:28px;border-top:2px solid var(--ink)}
       <div>
         <div class="fhd">Rates applied &mdash; $ per 1M tokens</div>
         <div class="rates">__RATES__</div>
-        <p class="fnote">Cache writes bill at 1.25&times; the input price (5-minute) or 2&times; (1-hour). Cache reads cost 0.025&times;&ndash;0.1&times; the input price, depending on the model. Fast mode, US-only processing and long Haiku&nbsp;5.5 prompts use their own published prices. Web search fees are not included. Unknown model IDs are priced as Opus&nbsp;5.5 and flagged above.</p>
+        <p class="fnote">Cache writes bill at 1.25&times; the input price (5-minute) or 2&times; (1-hour). Cache reads cost 0.025&times;&ndash;0.1&times; the input price, depending on the model. Fast mode, US-only processing and long Haiku&nbsp;5.5 prompts use their own published prices. Web search is billed at $10 per 1,000 searches. Unknown model IDs are priced as Opus&nbsp;5.5 and flagged above.</p>
       </div>
       <div>
         <div class="fhd">How this was counted</div>
@@ -2072,6 +2157,8 @@ def build_html(data, days):
             "Timestamps converted to local time before day, weekday and hour bucketing.",
             "Projects resolved back to their real folder paths and grouped by workstream.",
             "Window requested: trailing {} days; charted from the first day with activity.".format(days),
+            "{:,} web searches, billed at $10 per 1,000: {}.".format(
+                data["web_searches"], fmt_cost(data["web_search_cost"])),
             "Billing type and limit percentages read from local Claude Code config. "
             "No email, account ID or machine ID is read or included in this file.",
         ])
@@ -2118,6 +2205,9 @@ def build_html(data, days):
     out = TEMPLATE
     for k, v in reps.items():
         out = out.replace(k, v)
+    if plan["kind"] == "subscription":
+        # On a subscription the dollars are not a bill; name them for what they are.
+        out = out.replace("Estimated spend", "API-equivalent spend")
     return out
 
 
