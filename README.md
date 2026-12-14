@@ -68,7 +68,7 @@ It isn't a fixed checklist. The report runs ten checks against your own use: whe
 
 People share this report, so it's made to be safe to share.
 
-To find out how you pay, the report reads just two things from `~/.claude.json`: your **billing type** (subscription or API) and the **limit percentages** Claude Code saves there. It never reads or writes your email address, account or organisation IDs, organisation name, display name, user ID or computer ID, and none of them end up in the page. Your user name doesn't either: wherever a project sits in your home folder, the page shows that folder as `~`. If the settings file is missing or can't be read, the report says it doesn't know how you pay and carries on.
+To find out how you pay, the report reads just two things from Claude Code's settings file (`~/.claude.json`, or the one in `CLAUDE_CONFIG_DIR` if you've set it): your **billing type** (subscription or API) and the **limit percentages** Claude Code saves there. It never reads or writes your email address, account or organisation IDs, organisation name, display name, user ID or computer ID, and none of them end up in the page. Your user name doesn't either: any home folder (yours, or one in logs copied from another computer) shows as `~`, and a project whose folder can't be found shows as "Folder 1", "Folder 2" and so on. If the settings file is missing or can't be read, the report says it doesn't know how you pay and carries on. If you point the report at logs copied from somewhere else, it only reads the settings file that came with them, never this computer's.
 
 Project names come from the folder names on your computer, so they *are* in the report. Have a quick look before you post one publicly.
 
@@ -123,7 +123,7 @@ No pip packages, no `jq`, no Node.
 | `--days N` | `30` | How many days back to look |
 | `--out PATH` | `./claude-usage-report.html` | Where to save the report |
 | `--no-open` | off | Don't open the report in a browser |
-| `--claude-dir PATH` | `~/.claude/projects` | Use this if Claude Code keeps its logs somewhere else |
+| `--claude-dir PATH` | `~/.claude/projects` (or `projects` in `CLAUDE_CONFIG_DIR`) | Use this if Claude Code keeps its logs somewhere else. `~/.claude` works too |
 
 ## Look and Colours
 
@@ -185,16 +185,16 @@ Web search costs $10 per 1,000 searches, using the count each reply records. A m
 | There are no limit percentages in the plan box | Recent versions of Claude Code don't save them on your computer. The report works out the same 5-hour and 7-day periods from your logs instead. Type `/usage` in Claude Code to see your real percentages |
 | The What to Change list is nearly empty | The report leaves out advice your numbers can't back up. That usually means a short period or a single model. Try `--days 90` |
 | A model shows `(default)` at the bottom | It isn't in `RATES` yet. Add its prices to the list |
-| A project is grouped somewhere odd | Claude Code changes folder names when it saves logs, and some detail is lost, so the report has to guess. Please open an issue with the folder name |
+| A project shows as "Folder 1" under Folders not found | Its logs are very old, and its folder is no longer on this computer, so the report can't tell its real name. It never guesses, because a guess could show a user name |
 | Fewer days with use than I expected | Only days with use in the logs count. Quiet days still show in the chart, as empty bars |
 
 ## How It Works
 
 Claude Code adds one line to `~/.claude/projects/<project>/<session>.jsonl` for each event. Each reply from Claude includes a `usage` record with `input_tokens`, `output_tokens`, `cache_creation_input_tokens` (split into 5-minute and 1-hour saves under `cache_creation`), `cache_read_input_tokens`, and a web search count under `server_tool_use`. The script reads every log, keeps the replies inside the period, counts each reply once even if it appears more than once, groups them by day in your local time, and prices them.
 
-Alongside the cost, it keeps track of what the advice needs: which model wrote each reply, how far into its session the reply was, how much Claude had to read, whether it came from a subagent (`isSidechain`), its effort setting, and whether fast mode was on.
+Alongside the cost, it keeps track of what the advice needs: which model wrote each reply, how far into its session (or its subagent) the reply was, how much Claude had to read, whether it came from a subagent (`isSidechain`), its effort setting, and whether fast mode was on.
 
-Claude Code turns folder names into log folder names by changing every character that isn't a letter or a number into `-`, so some detail is lost. The script gets the real folders back by matching against the folders that actually exist on your computer, then groups projects by the folder they share.
+Each log line also records the folder Claude Code was working in (`cwd`). Claude Code names each log folder by changing every character in that path that isn't a letter or a number into `-`. The script does the same to each recorded folder, and the one that matches the log folder's name is the project's exact path. It then shows any home folder as `~` and groups projects by the folder they share. Very old logs don't record the folder, so for those it looks for a matching folder that still exists. Subagent logs (in `<session>/subagents/`) count as part of the session that started them.
 
 The report is one plain web page with its styles built in. There's no JavaScript and nothing is loaded from the internet, so it looks the same in any browser or email, and it keeps working years from now. Even the Auto, Light and Dark switch is plain CSS (hidden radio buttons and the `:has()` selector).
 

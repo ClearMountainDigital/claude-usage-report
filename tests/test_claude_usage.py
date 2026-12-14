@@ -137,17 +137,17 @@ class Page(unittest.TestCase):
     def setUpClass(cls):
         cls.tmp = tempfile.mkdtemp(prefix="cur-test-")
         cls.replies = write_logs(cls.tmp)
-        cls.saved = (cu.detect_plan, cu.group_for, cu.resolve_project_path)
+        cls.saved = (cu.detect_plan, cu.name_projects, cu.resolve_project_path)
         cu.detect_plan = lambda *a: {"kind": "subscription", "label": "Claude subscription",
                                   "limits": [], "limits_age_h": None, "extra_usage": None}
-        cu.group_for = lambda resolved, encoded, base, home_base=None: ("Group " + encoded, encoded)
+        cu.name_projects = lambda real: {p: ("Group " + p, p) for p in real}
         cu.resolve_project_path = lambda encoded: (None, encoded)
         cls.data = cu.collect(cls.tmp, 30)
         cls.html = cu.build_html(cls.data, 30)
 
     @classmethod
     def tearDownClass(cls):
-        cu.detect_plan, cu.group_for, cu.resolve_project_path = cls.saved
+        cu.detect_plan, cu.name_projects, cu.resolve_project_path = cls.saved
         shutil.rmtree(cls.tmp)
 
     def test_counts_each_reply_once(self):
@@ -248,20 +248,43 @@ class CacheSaving(unittest.TestCase):
         self.assertAlmostEqual(data["cache_saved"], 3.80 - 4.00)
 
 
+def names(real, home=None):
+    """name_projects() with the home folder set to `home` for the call."""
+    saved = cu.Path.home
+    try:
+        if home:
+            cu.Path.home = staticmethod(lambda: cu.Path(home))
+        return cu.name_projects(real)
+    finally:
+        cu.Path.home = saved
+
+
+def shown(result):
+    return " ".join(g + " " + c for g, c in result.values())
+
+
 class Folders(unittest.TestCase):
     def test_project_at_the_base_stays_in_the_tree(self):
         paths = ["/x/Documents", "/x/Documents/Projects/a", "/x/Documents/Projects/b"]
         self.assertEqual(cu.choose_base(paths), "/x/Documents")
 
     def test_unresolved_windows_name_is_not_grouped_under_the_drive(self):
-        group, _ = cu.group_for((None, ""), "C--Users-me-app", None)
+        group, child = names({"C--Users-me-app": None})["C--Users-me-app"]
         self.assertNotEqual(group, "C")
+        self.assertNotIn("me", child.split())
+
+
+ENV_KEYS = ("ANTHROPIC_API_KEY", "CLAUDE_CONFIG_DIR")
 
 
 class Plan(unittest.TestCase):
-    def detect(self, cfg):
+    def detect(self, cfg, env=None):
+        """detect_plan() on a made-up home folder, with only `env` set of the
+        variables it reads, so your own settings never leak into a test."""
         home = tempfile.mkdtemp(prefix="cur-home-")
         saved = cu.Path.home
+        saved_env = {k: os.environ.pop(k, None) for k in ENV_KEYS}
+        os.environ.update(env or {})
         try:
             with open(os.path.join(home, ".claude.json"), "w", encoding="utf-8") as fh:
                 json.dump(cfg, fh)
@@ -269,6 +292,10 @@ class Plan(unittest.TestCase):
             return cu.detect_plan()
         finally:
             cu.Path.home = saved
+            for k, v in saved_env.items():
+                os.environ.pop(k, None)
+                if v is not None:
+                    os.environ[k] = v
             shutil.rmtree(home)
 
     def test_any_subscription_billing_type(self):
@@ -291,23 +318,22 @@ class Plan(unittest.TestCase):
 
 class SecondReview(unittest.TestCase):
     def test_base_at_root_still_groups(self):
-        base = cu.choose_base(["/Users/me/app", "/opt/tool"])
-        self.assertEqual(base, "/")
-        self.assertEqual(cu.group_for(("/opt/tool", ""), "-opt-tool", base)[0], "opt")
+        self.assertEqual(cu.choose_base(["/srv/app", "/opt/tool"]), "/")
+        got = names({"a": "/Users/me/app", "b": "/opt/tool"}, home="/Users/me")
+        self.assertEqual(got["b"][0], "opt")
 
     def test_temp_root_is_scratch(self):
         self.assertTrue(cu._is_scratch("/private/tmp"))
 
     def test_deleted_folder_hides_the_home_folder(self):
-        home = cu._encode(str(cu.Path.home()))
-        group, child = cu.group_for((None, ""), home + "-Documents-old-app", None)
-        user = os.path.basename(str(cu.Path.home()))
-        self.assertNotIn(user, group + child)
+        enc = cu._encode("/Users/zzuser") + "-Documents-old-app"
+        got = names({enc: cu.project_path(enc, cu.Counter())}, home="/Users/zzuser")
+        self.assertNotIn("zzuser", shown(got))
 
     def test_home_folder_is_shown_as_tilde(self):
-        home = str(cu.Path.home())
-        group, child = cu.group_for((home, ""), "x", home)
-        self.assertNotIn(os.path.basename(home), group + child)
+        got = names({"x": "/Users/zzuser"}, home="/Users/zzuser")
+        self.assertNotIn("zzuser", shown(got))
+        self.assertTrue(got["x"][0].startswith("~"))
 
     def test_odd_effort_value_does_not_stop_the_report(self):
         tmp = tempfile.mkdtemp(prefix="cur-effort-")
@@ -333,11 +359,10 @@ class SecondReview(unittest.TestCase):
 
 class ThirdReview(unittest.TestCase):
     def test_home_folder_name_hidden_when_base_is_above_it(self):
-        home = str(cu.Path.home())
-        base = os.path.dirname(home)            # e.g. /Users
-        path = os.path.join(home, "code", "app")
-        group, child = cu.group_for((path, ""), "x", base)
-        self.assertNotIn(os.path.basename(home), group + child)
+        got = names({"a": "/zzroot/zzuser/code/app", "b": "/zzroot/other"},
+                    home="/zzroot/zzuser")
+        self.assertNotIn("zzuser", shown(got))
+        self.assertEqual(got["a"][0], "code")
 
     def test_one_fast_reply_is_not_urgent(self):
         data = {"speeds": {"fast": 1, "standard": 9999}}
@@ -398,15 +423,8 @@ class FourthReview(unittest.TestCase):
         self.assertIn("one busy day", body)
 
     def test_api_key_alongside_subscription_is_mentioned(self):
-        saved = os.environ.get("ANTHROPIC_API_KEY")
-        os.environ["ANTHROPIC_API_KEY"] = "test-not-a-key"
-        try:
-            plan = Plan.detect(None, {"oauthAccount": {"billingType": "stripe_subscription"}})
-        finally:
-            if saved is None:
-                del os.environ["ANTHROPIC_API_KEY"]
-            else:
-                os.environ["ANTHROPIC_API_KEY"] = saved
+        plan = Plan.detect(None, {"oauthAccount": {"billingType": "stripe_subscription"}},
+                           env={"ANTHROPIC_API_KEY": "test-not-a-key"})
         self.assertTrue(plan.get("api_key_set"))
         data = {"days": 30, "windows": {}}
         saved_cells = cu.build_window_cells
@@ -432,20 +450,17 @@ class FourthReview(unittest.TestCase):
             os.makedirs(os.path.join(real, "app"))
             os.symlink(os.path.join(tmp, "real"), os.path.join(tmp, "link"))
             cu.Path.home = staticmethod(lambda: cu.Path(os.path.join(tmp, "link", "zzusername")))
-            group, child = cu.group_for((os.path.join(real, "app"), ""), "x", os.sep)
+            got = cu.name_projects({"a": os.path.join(real, "app")})
         finally:
             cu.Path.home = saved
             shutil.rmtree(tmp)
-        self.assertNotIn("zzusername", group + child)
+        self.assertNotIn("zzusername", shown(got))
 
     def test_partial_match_above_home_hides_the_user_name(self):
-        saved = cu.Path.home
-        try:
-            cu.Path.home = staticmethod(lambda: cu.Path("/zzroot/zzusername"))
-            group, child = cu.group_for(("/zzroot", "zzusername-Documents-app"), "x", os.sep)
-        finally:
-            cu.Path.home = saved
-        self.assertNotIn("zzusername", group + child)
+        # Only part of the folder is found: no guessed name reaches the page.
+        enc = "-zzroot-zzusername-Documents-app"
+        got = names({enc: cu.project_path(enc, cu.Counter())}, home="/zzroot/zzusername")
+        self.assertNotIn("zzusername", shown(got))
 
 
 class FifthReview(unittest.TestCase):
@@ -537,9 +552,8 @@ class SixthReview(unittest.TestCase):
             cu.Path.home = staticmethod(lambda: cu.Path("/zzroot/zzuser"))
             paths = ["/zzroot/zzuser/Documents/A", "/zzroot/zzuser/Documents/B",
                      "/zzroot/zzuser/code/C", "/Volumes/Ext/D"]
-            base = cu.choose_base(paths)
-            hb = cu.home_base_for(paths)
-            groups = {p: cu.group_for((p, ""), "x", base, hb)[0] for p in paths}
+            got = cu.name_projects({p: p for p in paths})
+            groups = {p: got[p][0] for p in paths}
         finally:
             cu.Path.home = saved
         self.assertEqual(groups["/zzroot/zzuser/Documents/A"], "Documents")
@@ -549,16 +563,12 @@ class SixthReview(unittest.TestCase):
 
 class SeventhReview(unittest.TestCase):
     def test_old_user_name_is_hidden(self):
-        saved = cu.Path.home
-        try:
-            cu.Path.home = staticmethod(lambda: cu.Path("/zzroot/zznewname"))
-            enc = "-zzroot-zzoldname-Documents-app"
-            partial = cu.group_for(("/zzroot", "zzoldname-Documents-app"), enc, "/zzroot")
-            gone = cu.group_for((None, enc), enc, "/zzroot")
-        finally:
-            cu.Path.home = saved
-        self.assertNotIn("zzoldname", "".join(partial + gone))
-        self.assertIn("app", "".join(partial))
+        # A renamed account: the logs name a home folder that no longer exists.
+        enc = "-Users-zzoldname-Documents-app"
+        got = names({"logged": "/Users/zzoldname/Documents/app",
+                     enc: cu.project_path(enc, cu.Counter())}, home="/Users/zznewname")
+        self.assertNotIn("zzoldname", shown(got))
+        self.assertEqual(got["logged"], ("Documents", "app"))
 
     def test_short_period_has_no_week_on_week_change(self):
         last = datetime(2026, 12, 13).date()
@@ -653,6 +663,56 @@ class SeventhReviewFollowUp(unittest.TestCase):
     def test_one_day_week_label(self):
         d = datetime(2026, 12, 13).date()
         self.assertEqual(cu.week_label(d, d, d), cu.fmt_day(d))
+
+
+class EighthReview(unittest.TestCase):
+    def test_exact_path_from_the_logs(self):
+        # "john.smith" codes to "john-smith": only the logged path says where the name ends.
+        enc = "-Users-john-smith-repo"
+        path = cu.project_path(enc, cu.Counter({"/Users/john.smith/repo": 3, "/tmp/x": 9}))
+        self.assertEqual(path, "/Users/john.smith/repo")
+        got = names({enc: path}, home="/Users/zzme")
+        self.assertNotIn("john", shown(got))
+        self.assertNotIn("smith", shown(got))
+
+    def test_other_systems_home_folders_are_hidden(self):
+        got = names({"a": "/home/bob/code/api", "b": "C:\\Users\\john.smith\\repo",
+                     "c": "/root/tools"}, home="/Users/zzme")
+        for name in ("bob", "john", "smith", "root"):
+            self.assertNotIn(name, shown(got))
+
+    def test_copied_logs_do_not_borrow_this_computers_plan(self):
+        home = tempfile.mkdtemp(prefix="cur-home4-")
+        copy = tempfile.mkdtemp(prefix="cur-copy-")
+        saved = cu.Path.home
+        saved_env = {k: os.environ.pop(k, None) for k in ENV_KEYS}
+        try:
+            with open(os.path.join(home, ".claude.json"), "w", encoding="utf-8") as fh:
+                json.dump({"oauthAccount": {"billingType": "stripe_subscription"}}, fh)
+            cu.Path.home = staticmethod(lambda: cu.Path(home))
+            plan = cu.detect_plan(os.path.join(copy, "projects"))
+        finally:
+            cu.Path.home = saved
+            for k, v in saved_env.items():
+                if v is not None:
+                    os.environ[k] = v
+            shutil.rmtree(home)
+            shutil.rmtree(copy)
+        self.assertEqual(plan["kind"], "unknown")
+
+    def test_plan_tests_ignore_your_environment(self):
+        plan = Plan.detect(None, [1, 2, 3], env={})
+        saved = os.environ.get("ANTHROPIC_API_KEY")
+        os.environ["ANTHROPIC_API_KEY"] = "test-not-a-key"
+        try:
+            again = Plan.detect(None, [1, 2, 3])
+        finally:
+            if saved is None:
+                os.environ.pop("ANTHROPIC_API_KEY", None)
+            else:
+                os.environ["ANTHROPIC_API_KEY"] = saved
+        self.assertEqual(plan["kind"], "unknown")
+        self.assertEqual(again["kind"], "unknown")
 
 
 if __name__ == "__main__":

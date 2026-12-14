@@ -22,10 +22,11 @@ import glob
 import html as H
 import json
 import os
+import posixpath
 import re
 import sys
 import webbrowser
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -279,19 +280,19 @@ def parse_reset(value):
 
 def config_files(claude_dir=None):
     """Where Claude Code's settings file can be, best match first."""
-    out = []
+    home_file = os.path.join(str(Path.home()), ".claude.json")
+    env = os.environ.get("CLAUDE_CONFIG_DIR")
+    env_dir = os.path.expanduser(env) if env else None
     if claude_dir:
-        # Logs from a config folder other than ~/.claude (CLAUDE_CONFIG_DIR, or a
-        # copy of one) have their settings file beside them. In ~/.claude itself,
-        # Claude Code keeps it in the home folder instead.
         parent = os.path.realpath(os.path.dirname(os.path.abspath(claude_dir)))
-        if parent != os.path.realpath(os.path.join(str(Path.home()), ".claude")):
-            out.append(os.path.join(parent, ".claude.json"))
-    if os.environ.get("CLAUDE_CONFIG_DIR"):
-        out.append(os.path.join(os.path.expanduser(os.environ["CLAUDE_CONFIG_DIR"]),
-                                ".claude.json"))
-    out.append(os.path.join(str(Path.home()), ".claude.json"))
-    return out
+        if parent == os.path.realpath(os.path.join(str(Path.home()), ".claude")):
+            return [home_file]      # ~/.claude keeps its settings in the home folder
+        if env_dir and parent == os.path.realpath(env_dir):
+            return [os.path.join(env_dir, ".claude.json")]
+        # Logs from anywhere else (a copy, another account) have only their own
+        # settings: never this computer's, which may be someone else's plan.
+        return [os.path.join(parent, ".claude.json")]
+    return [os.path.join(env_dir, ".claude.json")] if env_dir else [home_file]
 
 
 def detect_plan(claude_dir=None):
@@ -462,12 +463,15 @@ def _tidy_segments(segs):
 
 
 def choose_base(paths):
-    """Deepest directory that still leaves >=2 projects sorted beneath it."""
+    """Deepest folder that still leaves >=2 projects sorted beneath it.
+
+    Works on shown paths ("/" separators, home as "~").
+    """
     real = [p for p in paths if p]
     if not real:
         return None
     try:
-        base = os.path.commonpath(real)
+        base = posixpath.commonpath(real)
     except ValueError:
         return None
     while True:
@@ -476,104 +480,110 @@ def choose_base(paths):
         nxt = set()
         deeper = 0
         for p in real:
-            if p == base or not _under(p, base):
+            if p == base or not _p_under(p, base):
                 continue
             deeper += 1
-            nxt.add(os.path.relpath(p, base).split(os.sep)[0])
+            nxt.add(posixpath.relpath(p, base).split("/")[0])
         if len(nxt) == 1 and deeper >= 2:
-            base = os.path.join(base, nxt.pop())
+            base = posixpath.join(base, nxt.pop())
             continue
         return base
 
 
-def home_base_for(paths):
-    """The shared folder of the projects inside home, or None with fewer than two."""
-    inside = [p for p in paths if p and any(_under(p, h) for h in _homes())]
-    return choose_base(inside) if len(inside) >= 2 else None
-
-
-def _home_parents():
-    """Folders that hold home folders, such as /Users or /home."""
-    return {os.path.dirname(h) for h in _homes()}
-
-
-def _drop_old_home(encoded_rest):
-    """Drop the first name (an old user name) from an unmatched rest of a path."""
-    tail = encoded_rest.split("-", 1)[1] if "-" in encoded_rest else ""
-    return "-".join(s for s in tail.split("-") if s) or "~"
-
-
 def _homes():
-    """The home folder as written and as stored on disk (they differ through a link)."""
+    """This computer's home folder, as written and as stored on disk (a link can differ)."""
     home = str(Path.home())
     real = os.path.realpath(home)
     return [home] if real == home else [home, real]
 
 
-def _folder_name(path):
-    """A folder's last name, but "~" for the home folder: that name is the user name."""
-    return "~" if path in _homes() else os.path.basename(path)
+# Any user's home folder, on any system: /Users/<name>, /home/<name>,
+# C:/Users/<name> and the like. The name is the user name, so it is never shown.
+HOME_ROOT_RE = re.compile(
+    r"^(?:/(?:Users|home|usr/home|var/home|export/home)/[^/]+|/root"
+    r"|[A-Za-z]:/(?:Users|Documents and Settings)/[^/]+)(?=/|$)", re.IGNORECASE)
 
 
-def group_for(resolved, encoded, base, home_base=None):
-    """(group name, child name) for one project."""
-    path, extra = resolved
-    if path is not None and extra and path in _home_parents():
-        # A home folder that no longer exists (a renamed account, or logs copied
-        # from another computer): the rest starts with that old user name.
-        return ("Old home folders", _drop_old_home(extra))
-    if path is not None and extra:
-        # The folder search stopped above the home folder: the unmatched rest
-        # starts with the user name. Treat it as a path inside home instead.
-        for h in _homes():
-            if _under(h, path) and h != path:
-                rel = _encode(os.path.relpath(h, path))
-                if extra == rel or extra.startswith(rel + "-"):
-                    path, extra = h, extra[len(rel):].lstrip("-")
-                    break
-    if path is None:
-        # The folder is gone. Drop the encoded home folder so the user name never
-        # reaches a page people share, then name it from what is left.
-        for h in _homes():
-            home = _encode(h)
-            if encoded == home or encoded.startswith(home + "-"):
-                encoded = encoded[len(home):].lstrip("-") or "~"
-                break
+def _p_under(path, base):
+    """True when a shown path is base itself or sits inside it."""
+    return path == base or path.startswith(base.rstrip("/") + "/")
+
+
+def shown_path(path):
+    """A real path as the page shows it: "/" separators, and any home folder as "~".
+
+    This runs before anything else reads the path, so no later step can put a
+    user name on the page.
+    """
+    p = path.replace("\\", "/")
+    for h in _homes():
+        h = h.replace("\\", "/").rstrip("/")
+        if h and _p_under(p, h):
+            return "~" + p[len(h):]
+    m = HOME_ROOT_RE.match(p)
+    return "~" + p[m.end():] if m else p
+
+
+def project_path(encoded, cwds):
+    """A project's real folder, or None.
+
+    Each log line records the folder Claude Code ran in. Claude Code names the
+    log folder by coding that path, and the coding only goes one way, so the
+    logged folder whose coded name matches is the project's exact path. Very old
+    logs without it fall back to finding a folder that still exists.
+    """
+    for cwd, _ in cwds.most_common():
+        if _encode(cwd) == encoded:
+            return cwd
+    path, left = resolve_project_path(encoded)
+    return path if path and not left else None
+
+
+def _name_under(shown, base):
+    """(group, child) for a shown path inside base."""
+    if shown == base:
+        name = posixpath.basename(base) or base
+        return ("{} (unscoped)".format(name), name)
+    segs = _tidy_segments([x for x in posixpath.relpath(shown, base).split("/")
+                           if x and x != "."])
+    if not segs:
+        name = posixpath.basename(base) or base
+        return ("{} (unscoped)".format(name), name)
+    head, tail = segs[0], segs[1:]
+    return (head, " › ".join(tail) if tail else head)
+
+
+def name_projects(real):
+    """{project: (group, child)} from {project: real folder or None}.
+
+    Projects in home folders are grouped from their own shared folder, and the
+    rest from theirs, so one project elsewhere doesn't fold all of home into one
+    group. A project whose folder can't be found gets a plain number: its log
+    folder's coded name can't be split safely, so none of it is shown.
+    """
+    out, shown = {}, {}
+    for i, proj in enumerate(sorted(p for p, path in real.items() if not path), 1):
+        out[proj] = ("Folders not found", "Folder {}".format(i))
+    for proj, path in real.items():
+        if not path:
+            continue
+        s = shown_path(path)
+        if _is_scratch(path):
+            # The tail below a temp session dir is the only part worth naming.
+            out[proj] = ("Sandbox worktrees", posixpath.basename(s.rstrip("/")) or s)
+            continue
+        shown[proj] = s
+    in_home = [s for s in shown.values() if _p_under(s, "~")]
+    others = [s for s in shown.values() if not _p_under(s, "~")]
+    home_base = (choose_base(in_home) if len(in_home) > 1 else None) or "~"
+    other_base = choose_base(others) if len(others) > 1 else None
+    for proj, s in shown.items():
+        if _p_under(s, "~"):
+            base = home_base
         else:
-            for parent in _home_parents():
-                enc = _encode(parent)
-                if parent != os.sep and encoded.startswith(enc + "-"):
-                    return ("Old home folders", _drop_old_home(encoded[len(enc) + 1:]))
-        drive = DRIVE_RE.match(encoded)
-        segs = [s for s in (drive.group(2) if drive else encoded).split("-") if s]
-        return (segs[0] if segs else encoded, "-".join(segs[1:]) or encoded)
-    if _is_scratch(path):
-        # The tail below a temp session dir is the only part worth naming.
-        return ("Sandbox worktrees", extra or os.path.basename(path))
-    if base and path == base and not extra:
-        return ("{} (unscoped)".format(_folder_name(base)), _folder_name(base))
-    if base and _under(path, base):
-        home = next((h for h in _homes() if _under(path, h)), None)
-        if home and _under(home, base) and home != base:
-            # The base sits above the home folder (a project lives outside it).
-            # Group home projects from their own shared folder, so they keep their
-            # real top folders, and never name the home folder (the user name).
-            hb = home_base if home_base and _under(path, home_base) else home
-            if path == hb and not extra:
-                return ("{} (unscoped)".format(_folder_name(hb)), _folder_name(hb))
-            segs = os.path.relpath(path, hb).split(os.sep) if path != hb else []
-        else:
-            segs = os.path.relpath(path, base).split(os.sep) if path != base else []
-        if extra:
-            segs = segs + [extra]
-        segs = _tidy_segments([s for s in segs if s and s != "."])
-        if not segs:
-            return ("{} (unscoped)".format(_folder_name(base)), _folder_name(base))
-        head, tail = segs[0], segs[1:]
-        return (head, " › ".join(tail) if tail else head)
-    home = next((h for h in _homes() if _under(path, h)), None)
-    label = "~" + path[len(home):] if home else path
-    return ("Elsewhere", label + (" › " + extra if extra else ""))
+            base = other_base or ("/" if s.startswith("/") else s.split("/")[0])
+        out[proj] = _name_under(s, base)
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -656,6 +666,7 @@ def collect(claude_dir, days):
     lane_turns = defaultdict(int)                   # reply_lane -> replies in the window
     session_cost = defaultdict(float)
     events = []                                     # (utc datetime, cost) per reply
+    proj_cwds = defaultdict(Counter)                # project -> folders its logs ran in
 
     for f in files:
         # <project>/<session>.jsonl, or <project>/<session>/subagents/<agent>.jsonl
@@ -680,6 +691,8 @@ def collect(claude_dir, days):
                     continue
                 if not isinstance(obj, dict):
                     continue
+                if isinstance(obj.get("cwd"), str):
+                    proj_cwds[proj][obj["cwd"]] += 1
                 side = bool(obj.get("isSidechain"))
                 if side and not run[1]:
                     run[0] += 1     # a new subagent run starts here
@@ -799,14 +812,8 @@ def collect(claude_dir, days):
     if not proj_model:
         return None
 
-    # ---- resolve project dirs to real paths, then fold into a folder tree ----
-    encoded_names = list(proj_model)
-    resolved = {p: resolve_project_path(p) for p in encoded_names}
-    # Partial matches that stopped at /Users or /home would pull the base up there.
-    real_paths = [v[0] for v in resolved.values() if v[0] and not _is_scratch(v[0])
-                  and not (v[1] and v[0] in _home_parents())]
-    base = choose_base(real_paths)
-    home_base = home_base_for(real_paths)
+    # ---- find each project's real folder, then fold them into a folder tree ----
+    names = name_projects({p: project_path(p, proj_cwds[p]) for p in proj_model})
 
     projects = []
     model_totals = defaultdict(lambda: {"tokens": 0, "cost": 0.0, "output": 0, "turns": 0})
@@ -826,7 +833,7 @@ def collect(claude_dir, days):
             model_totals[model]["output"] += toks["output"]
         if p_cost <= 0:
             continue
-        grp, child = group_for(resolved[proj], proj, base, home_base)
+        grp, child = names[proj]
         projects.append({
             "group": grp,
             "child": child,
