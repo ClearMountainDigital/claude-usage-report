@@ -1075,10 +1075,10 @@ def esc(s):
 def build_facts(a, data, n_models):
     facts = [
         (fmt_cost(data["grand_cost"]),
-         "Estimated spend, {} days observed".format(len(a["daily"])), "var(--ink)"),
+         "Estimated spend, {} days observed".format(len(a["daily"])), "var(--heading)"),
         (fmt_tokens(data["grand_tokens"]),
          "Tokens billed across {} model{}".format(n_models, "" if n_models == 1 else "s"),
-         "var(--ink)"),
+         "var(--heading)"),
         (fmt_cost(a["max_day"]),
          "Peak day — {}, {} the daily mean".format(
              fmt_day(a["peak_date"]), fmt_mult(safe_div(a["max_day"], a["mean"], 0))),
@@ -1094,13 +1094,15 @@ def build_pace_rows(a):
     n = len(a["daily"])
     late = n - a["half"]
     rows = [
-        ("Window average", fmt_cost(a["mean"]) + "/day", "var(--ink)"),
-        ("Trailing 7-day", fmt_cost(a["rate7"]) + "/day",
+        ("Window average", fmt_cost(a["mean"]) + "/day", "var(--heading)"),
+        ("Trailing 7-day", ("\u25b2 " if a["rate7"] > a["mean"] else "\u25bc ")
+         + fmt_cost(a["rate7"]) + "/day",
          "var(--neg)" if a["rate7"] > a["mean"] else "var(--pos)"),
         ("If the last {} days repeat".format(late),
-         fmt_cost0(safe_div(a["last_half"], late) * 30) + "/mo",
+         ("\u25b2 " if safe_div(a["last_half"], late) > a["mean"] else "\u25bc ")
+         + fmt_cost0(safe_div(a["last_half"], late) * 30) + "/mo",
          "var(--neg)" if safe_div(a["last_half"], late) > a["mean"] else "var(--pos)"),
-        ("Idle days in window", "{} of {}".format(a["idle"], n), "var(--muted)"),
+        ("Idle days in window", "{} of {}".format(a["idle"], n), "var(--body)"),
     ]
     return "\n".join(
         '<div class="pace-row"><div class="pace-l">{l}</div>'
@@ -1113,16 +1115,16 @@ def build_kpis(a, data, context_tax, cache_pct):
         ("Estimated spend", fmt_cost(data["grand_cost"]),
          "{} days · {}/day average".format(len(a["daily"]), fmt_cost(a["mean"])),
          "var(--accent)", True),
-        ("Monthly pace", fmt_cost0(a["pace"]), "at the trailing 7-day rate", "var(--ink)", False),
+        ("Monthly pace", fmt_cost0(a["pace"]), "at the trailing 7-day rate", "var(--heading)", False),
         ("Saved by caching", fmt_cost0(data["cache_saved"]),
          "{} off list — the cache is working".format(fmt_pct(cache_pct)), "var(--pos)", False),
         ("Context tax", fmt_pct(context_tax), "of spend is re-reading context", "var(--neg)", False),
     ]
     return "\n".join(
-        '<div class="kpi{a}"><div class="kpi-l">{l}</div>'
+        '<div class="card kpi"><div class="kpi-l">{l}</div>'
         '<div class="kpi-v" style="color:{c}">{v}</div>'
         '<div class="kpi-s">{s}</div></div>'.format(
-            a=" kpi-accent" if acc else "", l=esc(l), v=esc(v), s=esc(s), c=c)
+            l=esc(l), v=esc(v), s=esc(s), c=c)
         for l, v, s, c, acc in kpis)
 
 
@@ -1137,18 +1139,18 @@ def build_cadence(a):
         is_peak = c == max_day and c > 0
         h = max(3, round(c / max_day * plot)) if c > 0 and max_day else 2
         fill = ("var(--accent)" if is_peak else "var(--mc1)") if c > 0 else "transparent"
-        border = "0" if c > 0 else "1px dashed var(--line)"
+        border = "0" if c > 0 else "1px dashed var(--border-strong)"
         cost_lbl = fmt_cost0(c) if (c > 0 and show_cost) else ""
         title = "{} · {}".format(d.isoformat(), fmt_cost(c) if c > 0 else "no sessions")
         bars.append(
             '<div class="bar" title="{t}"><div class="bar-lbl" style="color:{lc}">{cl}</div>'
             '<div class="bar-col" style="height:{h}px;background:{f};border:{b}"></div></div>'
-            .format(t=esc(title), lc="var(--accent)" if is_peak else "var(--muted)",
+            .format(t=esc(title), lc="var(--accent)" if is_peak else "var(--body)",
                     cl=esc(cost_lbl), h=h, f=fill, b=border))
         labels.append(
             '<div class="xlab"><div class="xd" style="color:{dc};font-weight:{fw}">{dom}</div>'
             '<div class="xw">{wd}</div></div>'.format(
-                dc="var(--ink)" if c > 0 else "var(--faint)",
+                dc="var(--heading)" if c > 0 else "var(--subtle)",
                 fw="700" if is_peak else "400", dom=d.day,
                 wd=WEEKDAYS[(d.weekday() + 1) % 7][0].upper()))
 
@@ -1171,7 +1173,7 @@ def build_cadence(a):
             fmt_cost0(a["trail"][min(a["half"], n - 1)]), fmt_cost0(a["rate7"])),
     ]
     notes_html = "\n".join(
-        '<div class="note-item"><span class="mk">&#9656;</span><span>{}</span></div>'.format(esc(t))
+        '<div class="note-item"><span class="mk" aria-hidden="true">&#9656;</span><span>{}</span></div>'.format(esc(t))
         for t in notes)
     return "\n".join(bars), "\n".join(labels), pts, mean_y, ticks, notes_html
 
@@ -1218,7 +1220,7 @@ def build_anatomy(data, context_tax, cache_pct, would_be):
         (fmt_pct(context_tax), "Context tax", "var(--accent)",
          "Share of spend that is re-reading and re-writing context rather than "
          "generating anything new."),
-        ("${:,.3f}".format(safe_div(data["grand_cost"], resp)), "Per model response", "var(--ink)",
+        ("${:,.3f}".format(safe_div(data["grand_cost"], resp)), "Per model response", "var(--heading)",
          "{:,} responses · {} tokens in, {} output tokens out, per response.".format(
              data["responses"], fmt_tokens(safe_div(data["grand_tokens"], resp)),
              fmt_tokens(safe_div(data["tt_tokens"].get("output", 0), resp)))),
@@ -1240,15 +1242,14 @@ def build_model_rows(data, order, mcolor):
         v = totals[m]
         e = effs[m]
         col = ("var(--neg)" if e > eff_max * 0.66 else
-               "var(--pos)" if e < eff_max * 0.33 else "var(--ink)")
+               "var(--pos)" if e < eff_max * 0.33 else "var(--heading)")
         rows.append(
-            '<div class="mrow">'
-            '<div class="mname"><span class="chip" style="background:{c}"></span>'
-            '<span class="mn">{n}</span></div>'
-            '<div class="mshare"><div class="mtrack"><div class="mfill" '
-            'style="width:{w:.1f}%;background:{c}"></div></div><span class="mpct">{p}</span></div>'
-            '<div class="mcost">{cost}</div><div class="mout">{out}</div>'
-            '<div class="meff" style="color:{ec}">{eff}</div></div>'.format(
+            '<tr><th scope="row"><span class="mname"><span class="chip" style="background:{c}">'
+            '</span>{n}</span></th>'
+            '<td><div class="mshare"><div class="mtrack"><div class="mfill" '
+            'style="width:{w:.1f}%;background:{c}"></div></div><span class="mpct">{p}</span></div></td>'
+            '<td class="num"><b>{cost}</b></td><td class="num">{out}</td>'
+            '<td class="num" style="color:{ec}"><b>{eff}</b></td></tr>'.format(
                 c=mcolor[m], n=esc(display_name(m)), w=safe_div(v["cost"], top_cost) * 100,
                 p=fmt_pct(safe_div(v["cost"], data["grand_cost"]) * 100),
                 cost=fmt_cost(v["cost"]), out=fmt_tokens(v["output"]),
@@ -1307,14 +1308,14 @@ def build_groups(data, a, mcolor):
         vmax = max(vals) or 1.0
         spark = "".join(
             '<div class="sp" style="height:{h}px;background:{c};opacity:{o}"></div>'.format(
-                h=max(2, round(v / vmax * 26)), c=gcolor if v > 0 else "var(--faint)",
+                h=max(2, round(v / vmax * 26)), c=gcolor if v > 0 else "var(--border-strong)",
                 o="{:.2f}".format(0.35 + 0.65 * (v / vmax)) if v > 0 else "0.3")
             for v in vals)
 
         now = sum(g["by_day"].get(d, 0.0) for d in wk_now)
         prev = sum(g["by_day"].get(d, 0.0) for d in wk_prev)
         if prev <= 0:
-            delta, dcolor = ("new" if now > 0 else "—"), "var(--faint)"
+            delta, dcolor = ("new" if now > 0 else "—"), "var(--subtle)"
         else:
             pct = (now / prev - 1) * 100
             delta = "{}{:.0f}%".format("+" if pct > 0 else "", pct)
@@ -1344,10 +1345,10 @@ def build_groups(data, a, mcolor):
                         s=stack, cost=fmt_cost(v["cost"])))
             kids.append(
                 '<details class="kid"><summary class="kid-hd">'
-                '<div class="kid-n"><span class="arw">&#9654;</span><span class="kid-t">{n}</span></div>'
+                '<div class="kid-n">{chev}<span class="kid-t">{n}</span></div>'
                 '<div class="kid-k">{tok} tok</div><div class="kid-c">{cost}</div></summary>'
                 '<div class="kid-body">{lines}{legend}</div></details>'.format(
-                    n=esc(p["child"]), tok=fmt_tokens(p["total_tokens"]),
+                    chev=CHEVRON, n=esc(p["child"]), tok=fmt_tokens(p["total_tokens"]),
                     cost=fmt_cost(p["cost"]), lines="".join(lines),
                     legend=build_token_legend("legend sub")))
 
@@ -1356,7 +1357,7 @@ def build_groups(data, a, mcolor):
             g["sessions"], "" if g["sessions"] == 1 else "s")
         out.append(
             '<details class="grp"><summary class="grp-hd">'
-            '<div class="grp-n"><span class="arw">&#9654;</span>'
+            '<div class="grp-n">{chev}'
             '<span class="rail" style="background:{gc}"></span>'
             '<div class="grp-tt"><div class="grp-t">{name}</div><div class="grp-m">{meta}</div></div></div>'
             '<div class="spark" title="{sptitle}">{spark}</div>'
@@ -1366,7 +1367,7 @@ def build_groups(data, a, mcolor):
             '<div class="grp-c"><div class="grp-cv">{cost}</div>'
             '<div class="grp-cp">{pct} of spend</div></div></summary>'
             '<div class="grp-comp">{comp}</div><div class="grp-body">{kids}</div></details>'.format(
-                gc=gcolor, name=esc(name), meta=esc(meta),
+                chev=CHEVRON, gc=gcolor, name=esc(name), meta=esc(meta),
                 sptitle=esc("Cost across {} equal slices of the window".format(len(buckets))),
                 spark=spark, dc=dcolor, delta=esc(delta),
                 tok=fmt_tokens(g["tokens"]), cost=fmt_cost(g["cost"]),
@@ -1376,8 +1377,8 @@ def build_groups(data, a, mcolor):
 
 def heat_color(level):
     if level <= 0:
-        return "var(--line2)"
-    return "color-mix(in srgb, var(--accent) {:.0f}%, var(--panel2))".format(14 + level * 9.5)
+        return "var(--surface-3)"
+    return "color-mix(in srgb, var(--accent) {:.0f}%, var(--surface-2))".format(14 + level * 9.5)
 
 
 def build_heat(data):
@@ -1441,8 +1442,8 @@ def build_drift(data, order, mcolor, last_day):
     return "\n".join(rows), legend
 
 
-SEV = {"high": ("var(--neg)", "Act on this"), "medium": ("var(--accent)", "Worth changing"),
-       "low": ("var(--muted)", "Good to know"), "good": ("var(--pos)", "Healthy")}
+SEV = {"high": ("b-neg", "Act on this"), "medium": ("b-warn", "Worth changing"),
+       "low": ("b-neutral", "Good to know"), "good": ("b-pos", "Healthy")}
 
 
 def fmt_when(dt):
@@ -1520,7 +1521,7 @@ def build_plan_banner(plan, data):
         limits += ('<div class="limits"><div class="limits-hd">Usage in your limit windows '
                    '<span>(API-equivalent)</span></div><div class="limits-row">{}</div>{}</div>'
                    .format(build_window_cells(data), note))
-    return ('<div class="plan"><div class="plan-tag">{}</div>'
+    return ('<div class="card plan"><span class="badge b-brand">{}</span>'
             '<div class="plan-body"><p>{}</p>{}</div></div>'
             .format(esc(plan["label"]), lede, limits))
 
@@ -1535,21 +1536,20 @@ def build_findings(issues, healthy):
         out.append(
             '<details class="find"{open}>'
             '<summary class="find-hd">'
-            '<span class="arw">&#9654;</span>'
             '<span class="find-n">{n:02d}</span>'
             '<span class="find-t">{title}</span>'
-            '<span class="find-sev" style="color:{col};border-color:{col}">{lbl}</span>'
+            '<span class="badge {col}">{lbl}</span>{chev}'
             '</summary>'
             '<div class="find-body">'
             '<div class="find-stat">{stat}</div>'
             '<div class="find-why"><span class="k">Why it matters</span>{why}</div>'
             '<div class="find-act"><span class="k">What to do</span>{act}</div>'
             '</div></details>'.format(
-                open=" open" if i <= 2 else "", n=i, title=esc(f.title), col=col,
+                open=" open" if i <= 2 else "", n=i, chev=CHEVRON, title=esc(f.title), col=col,
                 lbl=esc(lbl), stat=esc(f.stat), why=esc(f.why), act=esc(f.action)))
     if healthy:
         rows = "".join(
-            '<div class="ok"><span class="mk" style="color:var(--pos)">&#10003;</span>'
+            '<div class="ok"><span class="mk" aria-hidden="true">&#10003;</span>'
             '<span><b>{}</b> &mdash; {}</span></div>'.format(esc(f.title), esc(f.stat))
             for f in healthy)
         out.append('<div class="oks"><div class="oks-hd">Already in good shape</div>'
@@ -1581,17 +1581,18 @@ PRIMER = [
 
 def build_primer():
     return "".join(
-        '<details class="faq"><summary><span class="arw">&#9654;</span>{q}</summary>'
-        '<p>{a}</p></details>'.format(q=q, a=aa) for q, aa in PRIMER)
+        '<details class="faq"><summary><span>{q}</span>{chev}</summary>'
+        '<p>{a}</p></details>'.format(q=q, a=aa, chev=CHEVRON) for q, aa in PRIMER)
 
 
 def build_rates(order):
     out = []
     for m in order:
         inp, w5, w1, rd, o = rate_row(m)
-        note = "" if known_model(m) else '<span class="dflt">&nbsp;(default)</span>'
-        out.append('<div class="rate"><span class="rn">{n}</span> &nbsp;in ${i:g} &nbsp;cache write '
-                   '${w5:g} (5&nbsp;min) / ${w1:g} (1&nbsp;h) &nbsp;cache read ${rd:g} &nbsp;out ${o:g}{x}</div>'
+        note = "" if known_model(m) else ' <span class="dflt">(default)</span>'
+        out.append('<tr><th scope="row">{n}{x}</th><td class="num">${i:g}</td>'
+                   '<td class="num">${w5:g}</td><td class="num">${w1:g}</td>'
+                   '<td class="num">${rd:g}</td><td class="num">${o:g}</td></tr>'
                    .format(n=esc(display_name(m)), i=inp, w5=w5, w1=w1, rd=rd, o=o, x=note))
     return "\n".join(out)
 
@@ -1599,21 +1600,45 @@ def build_rates(order):
 # ---------------------------------------------------------------------------
 # Page template — fully static: no JavaScript, so it renders anywhere.
 # Theme switching uses CSS :has() on hidden radios.
+#
+# Layout, type, spacing, radius, shadows and components follow the TypeUI
+# "Enterprise" design system (8px grid, 1152px container, 8px radius,
+# shadow-xs cards, accordion/table/badge specs). Colours are the MountainLabs
+# palette mapped onto the Enterprise token names. Every text pair below was
+# measured: normal text >= 4.5:1, control boundaries and chart marks >= 3:1,
+# in both themes.
 # ---------------------------------------------------------------------------
 
 LIGHT_VARS = """
-  --paper:#f2eee4;--panel:#fbf9f4;--panel2:#f6f2e7;--ink:#26140a;--muted:#5d564a;--faint:#7d7564;
-  --line:#e2dbc9;--line2:#ece6d7;--accent:#866320;--accent-soft:#f0e4c8;
-  --pos:#3f5147;--neg:#9c423c;
+  --bg:#f2eee4;--surface:#fbf9f4;--surface-2:#f6f2e7;--surface-3:#ece6d7;
+  --border:#e2dbc9;--border-strong:#8a8170;
+  --heading:#26140a;--body:#5d564a;--subtle:#675f50;
+  --brand:#3f5147;--brand-soft:#e4ebe5;--brand-border:#b9c7bd;
+  --accent:#866320;--accent-soft:#f3e9cf;--accent-border:#dcc58f;
+  --pos:#3f5147;--pos-soft:#e4ebe5;--pos-border:#b9c7bd;
+  --neg:#9c423c;--neg-soft:#f7e6e3;--neg-border:#e3b4ae;
+  --seg-ink:#ffffff;
   --mc0:#3f5147;--mc1:#495b6c;--mc2:#a4561f;--mc3:#8c6a25;--mc4:#9c423c;--mc5:#716a56;
-  --shadow:0 1px 2px rgba(38,20,10,.05);"""
+  --shadow-xs:0 1px 2px 0 rgb(0 0 0 / .05);
+  --glint-hi:rgba(255,255,255,.25);--glint-lo:rgba(0,0,0,.12);"""
 
 DARK_VARS = """
-  --paper:#26140a;--panel:#301d0e;--panel2:#3a2513;--ink:#f4f1ea;--muted:#c2b49b;--faint:#9a8c72;
-  --line:#43301c;--line2:#382817;--accent:#d0aa68;--accent-soft:#3a2a12;
-  --pos:#96c8a5;--neg:#ee6c64;
+  --bg:#26140a;--surface:#301d0e;--surface-2:#3a2513;--surface-3:#47301b;
+  --border:#4a3520;--border-strong:#8f7f63;
+  --heading:#f4f1ea;--body:#c9bca4;--subtle:#ad9f85;
+  --brand:#96c8a5;--brand-soft:#24372b;--brand-border:#3d5a46;
+  --accent:#d0aa68;--accent-soft:#3f2e12;--accent-border:#6b5022;
+  --pos:#96c8a5;--pos-soft:#24372b;--pos-border:#3d5a46;
+  --neg:#ee6c64;--neg-soft:#4a1f1a;--neg-border:#7a3129;
+  --seg-ink:#26140a;
   --mc0:#96c8a5;--mc1:#96b4cd;--mc2:#e28a4a;--mc3:#d0aa68;--mc4:#ee6c64;--mc5:#a89e88;
-  --shadow:0 1px 3px rgba(0,0,0,.4);"""
+  --shadow-xs:0 1px 2px 0 rgb(0 0 0 / .05);
+  --glint-hi:rgba(255,255,255,.12);--glint-lo:rgba(0,0,0,.25);"""
+
+# Disclosure chevron for every <details> trigger (accordion spec: 16px, rotates 180deg open).
+CHEVRON = ('<svg class="chev" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true" '
+           'focusable="false"><path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" '
+           'stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>')
 
 TEMPLATE = r"""<!doctype html>
 <html lang="en">
@@ -1623,12 +1648,10 @@ TEMPLATE = r"""<!doctype html>
 <meta name="description" content="Estimated Claude Code token usage and spend — by day, model, and project — computed locally from your session logs. A zero-dependency dashboard by MountainLabs.ai.">
 <title>Claude Code — Token &amp; Cost Report</title>
 <style>
-/* MountainLabs.ai palette — forest/stone/slate identity hues, warm #26140A base,
-   amber spend accent; sage->rust->red reserved for semantic use. */
 :root{__LIGHT__
-  --serif:"Iowan Old Style","Palatino Linotype",Palatino,Georgia,"Times New Roman",serif;
-  --sans:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+  --font:Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;
   --mono:ui-monospace,"SF Mono",Menlo,Consolas,monospace;
+  --r:8px;--r-full:9999px;
 }
 @media (prefers-color-scheme:dark){:root{__DARK__
 }}
@@ -1638,310 +1661,312 @@ html:has(#t-light:checked){__LIGHT__
 html:has(#t-dark:checked){__DARK__
 }
 *{box-sizing:border-box}
-body{margin:0;background:var(--paper);color:var(--ink);font-family:var(--sans);
-  line-height:1.5;-webkit-font-smoothing:antialiased}
-a{color:var(--accent);text-decoration:underline;text-underline-offset:2px}
-a:hover{color:var(--ink)}
+html{-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--bg);color:var(--body);font-family:var(--font);font-size:16px;
+  line-height:1.625;-webkit-font-smoothing:antialiased;font-variant-numeric:tabular-nums}
+h1,h2,h3{color:var(--heading);font-weight:600;margin:0}
+p{margin:0}
+a{color:var(--brand);text-decoration:underline;text-underline-offset:2px}
+a:hover{text-decoration:none}
+a:focus-visible,summary:focus-visible{outline:2px solid var(--brand);outline-offset:2px;border-radius:var(--r)}
+b,strong{color:var(--heading);font-weight:600}
+code,.mono{font-family:var(--mono);font-size:.875em}
 summary{cursor:pointer;list-style:none}
 summary::-webkit-details-marker{display:none}
-details[open]>summary .arw{transform:rotate(90deg)}
-.wrap{max-width:1140px;margin:0 auto;padding:56px 32px 96px}
-.mono{font-family:var(--mono)}
-.eyebrow{font-family:var(--mono);font-size:10.5px;letter-spacing:.2em;text-transform:uppercase;color:var(--faint)}
-
-/* header */
-header.top{display:flex;justify-content:space-between;align-items:flex-end;gap:36px;flex-wrap:wrap;
-  border-bottom:2px solid var(--ink);padding-bottom:20px}
-h1{font-family:var(--serif);font-size:52px;font-weight:600;letter-spacing:-.025em;line-height:1;
-  margin:14px 0 0;color:var(--ink)}
-.lede{margin:14px 0 0;max-width:56ch;font-size:15px;line-height:1.6;color:var(--muted);text-wrap:pretty}
-.hright{flex:1 1 320px;display:flex;flex-direction:column;align-items:flex-end;gap:14px}
-.themebar{position:relative;display:inline-flex;border:1px solid var(--line);border-radius:8px;
-  overflow:hidden;background:var(--panel)}
-.themebar label{font-family:var(--mono);font-size:10.5px;letter-spacing:.06em;text-transform:uppercase;
-  padding:6px 12px;cursor:pointer;color:var(--muted);user-select:none;border-left:1px solid var(--line2)}
-.themebar label:first-of-type{border-left:0}
-.themebar label:hover{color:var(--ink)}
-.themebar .vh:checked + label{background:var(--accent-soft);color:var(--ink);font-weight:600}
-.themebar .vh:focus-visible + label{outline:2px solid var(--accent);outline-offset:-2px}
+.chev{flex:none;color:var(--body);transition:transform .15s}
+details[open]>summary .chev{transform:rotate(180deg)}
 .vh{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip:rect(0 0 0 0);
   white-space:nowrap;border:0}
-.rangebox{text-align:right}
-.rangebox .r{font-family:var(--mono);font-size:13px;color:var(--ink);font-variant-numeric:tabular-nums;
-  letter-spacing:-.01em}
-.rangebox .s{font-size:12px;color:var(--muted);margin-top:3px}
 
-.note{display:flex;gap:12px;align-items:baseline;font-size:12.5px;line-height:1.55;color:var(--muted);
-  background:var(--accent-soft);border:1px solid var(--line);border-radius:10px;padding:13px 16px;margin:22px 0 0}
-.note .tag{font-family:var(--mono);font-size:10px;letter-spacing:.1em;color:var(--accent);
-  text-transform:uppercase;white-space:nowrap;padding-top:2px}
-.note b{color:var(--ink)}
-.note code{font-family:var(--mono);font-size:11.5px}
-
-/* section furniture */
-section{margin:76px 0 0}
-.sec-head{border-bottom:1px solid var(--line);padding-bottom:14px;max-width:660px}
+/* layout: 1152px container, 24px gutters, mobile-first section rhythm */
+.wrap{max-width:1152px;margin:0 auto;padding:32px 24px 64px}
+section{padding-top:32px}
+.sec-head{margin-bottom:48px}
+.sec-head h2{max-width:24ch}
 .sec-head.wide{max-width:none;display:flex;align-items:flex-end;justify-content:space-between;
-  gap:28px;flex-wrap:wrap}
-.sec-head h2{font-family:var(--serif);font-size:29px;font-weight:600;letter-spacing:-.02em;
-  margin:9px 0 0;color:var(--ink)}
-.sec-head .desc{margin:9px 0 0;font-size:14px;line-height:1.6;color:var(--muted);text-wrap:pretty}
-.snum{font-family:var(--mono);font-size:10.5px;letter-spacing:.18em;text-transform:uppercase;color:var(--faint)}
-.panel{background:var(--panel);border:1px solid var(--line);border-top:0;border-radius:0 0 14px 14px;
-  box-shadow:var(--shadow)}
-.mk{font-family:var(--mono);font-size:10px;color:var(--accent)}
+  gap:24px;flex-wrap:wrap}
+.sec-head.wide>div:first-child{max-width:65ch}
+.eyebrow{font-size:12px;font-weight:500;letter-spacing:.4px;text-transform:uppercase;color:var(--subtle)}
+h1{font-size:32px;line-height:1.1;margin-top:8px}
+h2{font-size:28px;line-height:1.15;margin-top:8px;text-wrap:balance}
+h3{font-size:16px;font-weight:500;line-height:1.4}
+.lede{margin-top:16px;font-size:16px;line-height:1.7;max-width:65ch}
+.desc{margin-top:16px;font-size:16px;line-height:1.7;max-width:65ch;text-wrap:pretty}
+.small{font-size:14px;line-height:1.6}
 
-/* 01 headline */
-.headline{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:44px;margin-top:20px;
-  align-items:start}
-.verdict h2{font-family:var(--serif);font-size:38px;font-weight:600;line-height:1.14;letter-spacing:-.02em;
-  margin:0;color:var(--ink);text-wrap:pretty}
-.verdict p{margin:16px 0 0;font-size:15.5px;line-height:1.65;color:var(--muted);max-width:52ch;text-wrap:pretty}
-.facts{display:flex;gap:28px;flex-wrap:wrap;margin-top:28px;padding-top:24px;border-top:1px solid var(--line2)}
-.fact{min-width:150px}
-.fact-v{font-family:var(--mono);font-size:22px;font-weight:600;letter-spacing:-.02em;font-variant-numeric:tabular-nums}
-.fact-l{font-size:12.5px;color:var(--muted);margin-top:5px;max-width:22ch;line-height:1.45}
-.pacecard{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:22px 24px 20px;
-  box-shadow:var(--shadow)}
-.pace-lbl{font-family:var(--mono);font-size:10px;letter-spacing:.14em;text-transform:uppercase;color:var(--faint)}
-.pace-big{display:flex;align-items:baseline;gap:10px;margin-top:12px}
-.pace-big .v{font-family:var(--mono);font-size:38px;font-weight:600;letter-spacing:-.03em;
-  font-variant-numeric:tabular-nums;color:var(--accent);line-height:1}
-.pace-big .u{font-size:13px;color:var(--muted)}
-.pace-sub{font-size:12.5px;color:var(--muted);margin-top:10px;line-height:1.5}
-.pace-sub b{color:var(--ink);font-family:var(--mono)}
-.pace-rule{height:1px;background:var(--line2);margin:18px 0}
-.pace-row{display:flex;justify-content:space-between;align-items:baseline;gap:14px;padding:7px 0}
-.pace-l{font-size:12.5px;color:var(--muted)}
-.pace-v{font-family:var(--mono);font-size:13px;font-weight:600;font-variant-numeric:tabular-nums}
+/* cards, per cards.md */
+.card{background:var(--surface);border:1px solid var(--border);border-radius:var(--r);
+  box-shadow:var(--shadow-xs);padding:24px}
+.card-hd{display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:8px 16px}
+.card-p{margin:8px 0 24px;font-size:14px;line-height:1.6}
 
-/* kpi strip */
-.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(212px,1fr));border:1px solid var(--line);
-  border-radius:14px;overflow:hidden;background:var(--panel);box-shadow:var(--shadow);margin-top:64px}
-.kpi{padding:22px 24px 24px;border-left:1px solid var(--line2)}
-.kpi:first-child{border-left:0}
-.kpi-accent{background:linear-gradient(165deg,var(--accent-soft),var(--panel) 70%)}
-.kpi-l{font-family:var(--mono);font-size:10px;letter-spacing:.14em;text-transform:uppercase;color:var(--faint)}
-.kpi-v{font-family:var(--mono);font-size:27px;font-weight:600;letter-spacing:-.025em;margin-top:14px;
-  font-variant-numeric:tabular-nums;line-height:1}
-.kpi-s{font-size:12px;color:var(--muted);margin-top:9px;line-height:1.45}
+/* header */
+header.top{display:flex;justify-content:space-between;align-items:flex-end;gap:24px;flex-wrap:wrap;
+  padding-bottom:24px;border-bottom:1px solid var(--border)}
+.hright{display:flex;flex-direction:column;align-items:flex-start;gap:16px}
+.rangebox .r{font-size:16px;font-weight:500;color:var(--heading)}
+.rangebox .s{font-size:14px;line-height:1.6;margin-top:4px}
 
-/* 02 cadence */
-.chart-legend{display:flex;gap:18px;font-size:11px;color:var(--muted);align-items:center;white-space:nowrap;
-  flex-wrap:wrap}
-.chart-legend span.k{display:flex;align-items:center;gap:7px}
-.chart-legend .sw{width:11px;height:11px;border-radius:2px}
-.chart-body{padding:30px 26px 18px}
-.plot{display:flex;gap:26px}
-.yaxis{display:flex;flex-direction:column;justify-content:space-between;height:__CHARTH__px;text-align:right;
-  font-family:var(--mono);font-size:9.5px;color:var(--faint);font-variant-numeric:tabular-nums}
-.plotarea{flex:1;min-width:0}
-.chart{position:relative;height:__CHARTH__px;display:flex;align-items:flex-end;gap:5px;
-  border-bottom:1px solid var(--line)}
-.bar{flex:1;min-width:0;height:100%;display:flex;flex-direction:column;justify-content:flex-end;align-items:stretch}
-.bar-lbl{font-family:var(--mono);font-size:9.5px;font-weight:600;text-align:center;
-  font-variant-numeric:tabular-nums;margin-bottom:5px;white-space:nowrap}
-.bar-col{border-radius:3px 3px 0 0}
-.overlay{position:absolute;left:0;right:0;top:0;bottom:0;width:100%;height:100%;pointer-events:none;overflow:visible}
-.xaxis{display:flex;gap:5px;margin-top:9px}
-.xlab{flex:1;min-width:0;text-align:center}
-.xd{font-family:var(--mono);font-size:11px;font-variant-numeric:tabular-nums}
-.xw{font-family:var(--mono);font-size:8.5px;letter-spacing:.06em;color:var(--faint);margin-top:2px}
-.notes{display:flex;flex-wrap:wrap;gap:10px 28px;margin-top:22px;padding-top:16px;
-  border-top:1px solid var(--line2);font-size:12.5px;color:var(--muted)}
-.note-item{display:flex;gap:8px;align-items:baseline}
+/* theme switch: button group (button-group.md), small size, tertiary variant */
+.themebar{display:inline-flex;border-radius:var(--r);box-shadow:var(--shadow-xs)}
+.themebar label{display:inline-flex;align-items:center;gap:6px;white-space:nowrap;
+  font-size:14px;font-weight:500;line-height:20px;padding:8px 12px;min-height:36px;cursor:pointer;
+  color:var(--body);background:var(--surface);border:1px solid var(--border-strong);user-select:none;
+  transition:color .15s,background-color .15s}
+.themebar label+input+label,.themebar input+label~input+label{margin-left:-1px}
+.themebar label:first-of-type{border-radius:var(--r) 0 0 var(--r)}
+.themebar label:last-of-type{border-radius:0 var(--r) var(--r) 0}
+.themebar label:hover{background:var(--surface-2);color:var(--heading)}
+.themebar .vh:checked+label{background:var(--brand-soft);color:var(--heading);font-weight:600;
+  position:relative;z-index:1}
+.themebar .vh:checked+label::before{content:"\2713";font-weight:600}
+.themebar .vh:focus-visible+label{outline:2px solid var(--brand);outline-offset:2px;position:relative;z-index:2}
 
-/* 03 anatomy */
-.anat-body{padding:30px 28px}
-.comp{margin-bottom:26px}
-.comp-hd{display:flex;justify-content:space-between;align-items:baseline;margin-bottom:9px}
-.comp-t{font-family:var(--mono);font-size:10.5px;letter-spacing:.14em;text-transform:uppercase;
-  color:var(--ink);font-weight:600}
-.comp-n{font-family:var(--mono);font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}
-.comp-bar{display:flex;height:34px;border-radius:5px;overflow:hidden;background:var(--line2)}
-.seg{display:flex;align-items:center;justify-content:center;overflow:hidden}
-.seg span{font-family:var(--mono);font-size:10px;font-weight:600;color:rgba(255,255,255,.94);
-  white-space:nowrap;letter-spacing:.02em}
-.legend{display:flex;gap:20px;flex-wrap:wrap;margin-top:4px;font-size:12px;color:var(--muted)}
-.legend .li{display:flex;align-items:center;gap:8px}
-.legend .sw{width:11px;height:11px;border-radius:2px}
-.legend.sub{gap:16px;margin-top:9px;padding-left:138px;font-size:10.5px;color:var(--faint)}
-.legend.sub .sw{width:8px;height:8px}
-.anats{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:1px;background:var(--line2);
-  border:1px solid var(--line2);border-radius:12px;overflow:hidden;margin-top:30px}
-.anat{background:var(--panel2);padding:20px 22px}
-.anat-v{font-family:var(--mono);font-size:26px;font-weight:600;letter-spacing:-.025em;
-  font-variant-numeric:tabular-nums;line-height:1}
-.anat-l{font-family:var(--mono);font-size:9.5px;letter-spacing:.13em;text-transform:uppercase;
-  color:var(--faint);margin-top:11px}
-.anat-d{font-size:12.5px;color:var(--muted);margin-top:7px;line-height:1.5;text-wrap:pretty}
+/* alerts, per alerts.md */
+.alert{display:flex;gap:12px;align-items:flex-start;border:1px solid;border-radius:var(--r);
+  padding:16px;margin-top:24px;font-size:14px;line-height:1.6}
+.alert-warn{background:var(--accent-soft);border-color:var(--accent-border);color:var(--heading)}
+.alert .tag{font-size:12px;font-weight:600;letter-spacing:.4px;text-transform:uppercase;
+  white-space:nowrap;padding-top:1px;color:var(--heading)}
 
-/* 04 model economics */
-.mbody{padding:28px 28px 24px}
-.mhead,.mrow{display:grid;grid-template-columns:150px 1fr 96px 88px 104px;gap:14px}
-.mhead{padding:0 0 10px;border-bottom:1px solid var(--line);font-family:var(--mono);font-size:9.5px;
-  letter-spacing:.12em;text-transform:uppercase;color:var(--faint)}
-.mhead .r{text-align:right}
-.mrow{align-items:center;padding:13px 0;border-bottom:1px solid var(--line2)}
-.mname{display:flex;align-items:center;gap:9px;min-width:0}
-.chip{width:10px;height:10px;border-radius:2px;flex:none}
-.chip.sm{width:8px;height:8px}
-.mn{font-size:13.5px;font-weight:600;letter-spacing:-.01em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.mshare{display:flex;align-items:center;gap:10px}
-.mtrack{flex:1;height:8px;border-radius:4px;background:var(--line2);overflow:hidden}
-.mfill{height:100%;border-radius:4px}
-.mpct{font-family:var(--mono);font-size:11px;color:var(--faint);font-variant-numeric:tabular-nums;
-  width:34px;text-align:right}
-.mcost{font-family:var(--mono);font-size:13px;font-weight:600;text-align:right;font-variant-numeric:tabular-nums}
-.mout{font-family:var(--mono);font-size:12px;text-align:right;color:var(--muted);font-variant-numeric:tabular-nums}
-.meff{font-family:var(--mono);font-size:13px;font-weight:600;text-align:right;font-variant-numeric:tabular-nums}
-.insight{display:flex;gap:9px;align-items:baseline;margin-top:16px;font-size:12.5px;color:var(--muted);
-  line-height:1.55;max-width:74ch}
-
-/* 05 projects */
-.groups{display:flex;flex-direction:column;gap:10px;margin-top:20px}
-.grp{background:var(--panel);border:1px solid var(--line);border-radius:13px;box-shadow:var(--shadow);
-  overflow:hidden}
-.grp-hd{display:grid;grid-template-columns:1fr 96px 104px 78px 108px;gap:16px;align-items:center;padding:16px 20px}
-.grp-n{display:flex;align-items:center;gap:11px;min-width:0}
-.arw{color:var(--faint);font-size:9px;display:inline-block;transition:transform .18s;flex:none}
-.rail{width:9px;height:26px;border-radius:2px;flex:none}
-.grp-tt{min-width:0}
-.grp-t{font-size:15px;font-weight:600;letter-spacing:-.012em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.grp-m{font-family:var(--mono);font-size:10.5px;color:var(--faint);margin-top:2px}
-.spark{display:flex;align-items:flex-end;gap:2px;height:26px}
-.sp{flex:1;border-radius:1px}
-.grp-d{text-align:right}
-.grp-dv{font-family:var(--mono);font-size:12.5px;font-weight:600;font-variant-numeric:tabular-nums}
-.grp-dl{font-family:var(--mono);font-size:9px;letter-spacing:.1em;text-transform:uppercase;color:var(--faint);margin-top:2px}
-.grp-k{font-family:var(--mono);font-size:12px;color:var(--muted);text-align:right;font-variant-numeric:tabular-nums}
-.grp-c{text-align:right}
-.grp-cv{font-family:var(--mono);font-size:17px;font-weight:600;font-variant-numeric:tabular-nums;letter-spacing:-.02em}
-.grp-cp{font-family:var(--mono);font-size:10px;color:var(--faint);margin-top:2px}
-.grp-comp{height:7px;display:flex;margin:0 20px;border-radius:4px;overflow:hidden;background:var(--line2)}
-.grp-body{padding:16px 20px 18px}
-.kid{border-top:1px solid var(--line2)}
-.kid-hd{display:grid;grid-template-columns:1fr 90px 86px;gap:14px;align-items:center;padding:11px 0 11px 4px}
-.kid-n{display:flex;align-items:center;gap:10px;min-width:0}
-.kid-n .arw{font-size:8px}
-.kid-t{font-family:var(--mono);font-size:12.5px;color:var(--ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.kid-k{font-family:var(--mono);font-size:11px;color:var(--faint);text-align:right;font-variant-numeric:tabular-nums}
-.kid-c{font-family:var(--mono);font-size:13px;font-weight:600;text-align:right;font-variant-numeric:tabular-nums}
-.kid-body{padding:4px 0 14px 22px}
-.mm{display:grid;grid-template-columns:130px 1fr 74px;gap:13px;align-items:center;padding:6px 0}
-.mm-n{display:flex;align-items:center;gap:8px;min-width:0;font-family:var(--mono);font-size:11px}
-.mm-n span:last-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.mm-stack{display:flex;height:10px;border-radius:2px;overflow:hidden;background:var(--line2)}
-.mm-c{font-family:var(--mono);font-size:11.5px;font-weight:600;text-align:right;font-variant-numeric:tabular-nums}
-
-/* 06 rhythm */
-.rhythm{display:grid;grid-template-columns:1.5fr 1fr;gap:16px;margin-top:20px;align-items:start}
-.card{background:var(--panel);border:1px solid var(--line);border-radius:13px;padding:22px 24px;box-shadow:var(--shadow)}
-.card-hd{display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:12px}
-.card-t{font-size:14.5px;font-weight:600;letter-spacing:-.01em}
-.card-p{margin:6px 0 20px;font-size:12.5px;color:var(--muted);line-height:1.5}
-.hscale{display:flex;align-items:center;gap:7px;font-family:var(--mono);font-size:9.5px;color:var(--faint);
-  letter-spacing:.08em;text-transform:uppercase}
-.hs{width:13px;height:9px;border-radius:1px;border:1px solid var(--line)}
-.heat{margin-top:18px}
-.heat-row{display:flex;align-items:center;gap:9px;margin-bottom:3px}
-.heat-wd{font-family:var(--mono);font-size:9.5px;letter-spacing:.08em;color:var(--faint);width:24px}
-.heat-cells{display:flex;gap:2px;flex:1}
-.cell{flex:1;height:15px;border-radius:2px}
-.hticks{display:flex;gap:2px;margin:6px 0 0 33px}
-.ht{flex:1;text-align:center;font-family:var(--mono);font-size:8px;color:var(--faint)}
-.heat-note{margin:12px 0 0;font-size:12px;color:var(--muted)}
-.drift{margin-bottom:16px}
-.drift-hd{display:flex;justify-content:space-between;align-items:baseline;margin-bottom:6px;
-  font-family:var(--mono);font-size:10.5px;font-variant-numeric:tabular-nums}
-.drift-hd span:first-child{color:var(--ink)}
-.drift-hd span:last-child{color:var(--faint)}
-.drift-bar{display:flex;height:22px;border-radius:4px;overflow:hidden;background:var(--line2)}
-.dlegend{display:flex;gap:12px;flex-wrap:wrap;margin-top:4px;font-size:10.5px;color:var(--faint)}
-.dlegend .li{display:flex;align-items:center;gap:6px}
-.dlegend .sw{width:8px;height:8px;border-radius:2px}
+/* badges, per badges.md (pill) */
+.badge{display:inline-flex;align-items:center;gap:4px;white-space:nowrap;flex:none;
+  font-size:12px;font-weight:500;line-height:16px;padding:2px 8px;border:1px solid;border-radius:var(--r-full)}
+.b-neg{background:var(--neg-soft);border-color:var(--neg-border);color:var(--neg)}
+.b-warn{background:var(--accent-soft);border-color:var(--accent-border);color:var(--accent)}
+.b-pos{background:var(--pos-soft);border-color:var(--pos-border);color:var(--pos)}
+.b-neutral{background:var(--surface);border-color:var(--border);color:var(--heading)}
+.b-brand{background:var(--brand-soft);border-color:var(--brand-border);color:var(--heading)}
 
 /* plan banner */
-.plan{display:flex;gap:14px;align-items:flex-start;background:var(--panel);border:1px solid var(--line);
-  border-radius:12px;padding:16px 18px;margin:22px 0 0;box-shadow:var(--shadow)}
-.plan-tag{font-family:var(--mono);font-size:10px;letter-spacing:.1em;text-transform:uppercase;
-  color:var(--accent);white-space:nowrap;padding:4px 9px;border:1px solid var(--line);
-  border-radius:99px;background:var(--accent-soft);flex:none;margin-top:1px}
-.plan-body{min-width:0;flex:1}
-.plan-body p{margin:0;font-size:13px;line-height:1.6;color:var(--muted);text-wrap:pretty}
-.plan-body b{color:var(--ink)}
-.limits{margin-top:14px;padding-top:13px;border-top:1px solid var(--line2)}
-.limits-hd{font-family:var(--mono);font-size:9.5px;letter-spacing:.13em;text-transform:uppercase;
-  color:var(--faint);margin-bottom:10px}
-.limits-hd span{text-transform:none;letter-spacing:0}
-.limits-row{display:flex;gap:26px;flex-wrap:wrap}
-.lim{min-width:132px;flex:1 1 132px}
-.lim-l{font-size:11.5px;color:var(--muted)}
-.lim-v{font-family:var(--mono);font-size:19px;font-weight:600;font-variant-numeric:tabular-nums;
-  letter-spacing:-.02em;margin-top:2px}
-.lim-s{font-size:12px;color:var(--muted);font-weight:400;font-family:inherit}
-.lim-note{margin:10px 0 0;font-size:13px;color:var(--muted);max-width:68ch}
-.lim-track{height:5px;border-radius:3px;background:var(--line2);overflow:hidden;margin-top:6px}
-.lim-track div{height:100%;border-radius:3px}
+.plan{display:flex;gap:16px;align-items:flex-start;flex-wrap:wrap;margin-top:24px}
+.plan-body{min-width:0;flex:1 1 320px}
+.plan-body>p{font-size:16px;line-height:1.7;max-width:72ch}
+.limits{margin-top:24px;padding-top:16px;border-top:1px solid var(--border)}
+.limits-hd{font-size:14px;font-weight:500;color:var(--heading);margin-bottom:16px}
+.limits-hd span{font-weight:400;color:var(--body)}
+.limits-row{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:16px}
+.lim{min-width:0}
+.lim-l{font-size:14px;line-height:1.6}
+.lim-v{font-size:24px;font-weight:600;line-height:1.25;color:var(--heading);margin-top:4px}
+.lim-s{font-size:14px;line-height:1.6;font-weight:400;color:var(--body)}
+.lim-note{margin-top:16px;font-size:14px;line-height:1.6;max-width:72ch}
+.lim-track{height:8px;border-radius:var(--r-full);background:var(--surface-3);overflow:hidden;margin-top:8px}
+.lim-track div{height:100%;border-radius:var(--r-full)}
+
+/* 01 headline */
+.headline{display:grid;grid-template-columns:1fr;gap:32px;align-items:start}
+.verdict p{margin-top:16px;font-size:16px;line-height:1.7;max-width:65ch;text-wrap:pretty}
+.facts{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:16px;margin-top:32px;
+  padding-top:24px;border-top:1px solid var(--border)}
+.fact-v{font-size:24px;font-weight:600;line-height:1.25}
+.fact-l{font-size:14px;line-height:1.6;margin-top:4px}
+.pace-lbl{font-size:14px;font-weight:500;color:var(--heading)}
+.pace-big{display:flex;align-items:baseline;gap:8px;margin-top:8px;flex-wrap:wrap}
+.pace-big .v{font-size:32px;font-weight:600;line-height:1.1;color:var(--accent)}
+.pace-big .u{font-size:14px}
+.pace-sub{font-size:14px;line-height:1.6;margin-top:8px}
+.pace-rule{height:1px;background:var(--border);margin:16px 0}
+.pace-row{display:flex;justify-content:space-between;align-items:baseline;gap:16px;padding:8px 0}
+.pace-l{font-size:14px;line-height:1.6}
+.pace-v{font-size:14px;font-weight:600;white-space:nowrap}
+
+/* KPI stat cards */
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:24px;margin-top:48px}
+.kpi-l{font-size:14px;font-weight:500;color:var(--heading)}
+.kpi-v{font-size:32px;font-weight:600;line-height:1.1;margin-top:8px}
+.kpi-s{font-size:14px;line-height:1.6;margin-top:8px}
+
+/* 02 cadence */
+.chart-legend{display:flex;gap:8px 16px;font-size:14px;align-items:center;flex-wrap:wrap}
+.chart-legend span.k{display:inline-flex;align-items:center;gap:8px;white-space:nowrap}
+.chart-legend .sw{width:12px;height:12px;border-radius:2px;flex:none}
+.plot{display:flex;gap:16px}
+.yaxis{display:flex;flex-direction:column;justify-content:space-between;height:__CHARTH__px;text-align:right;
+  font-size:12px;line-height:1;color:var(--body);flex:none}
+.plotarea{flex:1;min-width:0}
+.chart{position:relative;height:__CHARTH__px;display:flex;align-items:flex-end;gap:4px;
+  border-bottom:1px solid var(--border-strong)}
+.bar{flex:1;min-width:0;height:100%;display:flex;flex-direction:column;justify-content:flex-end;align-items:stretch}
+.bar-lbl{font-size:12px;font-weight:600;text-align:center;margin-bottom:4px;white-space:nowrap}
+.bar-col{border-radius:4px 4px 0 0}
+.overlay{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;overflow:visible}
+.xaxis{display:flex;gap:4px;margin-top:8px}
+.xlab{flex:1;min-width:0;text-align:center;line-height:1.3}
+.xd{font-size:12px}
+.xw{font-size:12px;color:var(--body)}
+.notes{display:grid;gap:8px;margin-top:24px;padding-top:16px;border-top:1px solid var(--border);
+  font-size:14px;line-height:1.6}
+.note-item{display:flex;gap:8px;align-items:baseline}
+.mk{color:var(--accent);flex:none}
+
+/* 03 anatomy */
+.comp{margin-bottom:24px}
+.comp-hd{display:flex;justify-content:space-between;align-items:baseline;gap:16px;margin-bottom:8px}
+.comp-t{font-size:14px;font-weight:500;color:var(--heading)}
+.comp-n{font-size:14px}
+.comp-bar{display:flex;height:32px;border-radius:var(--r);overflow:hidden;background:var(--surface-3)}
+.seg{display:flex;align-items:center;justify-content:center;overflow:hidden}
+.seg span{font-size:12px;font-weight:600;color:var(--seg-ink);white-space:nowrap}
+.legend{display:flex;gap:8px 24px;flex-wrap:wrap;font-size:14px}
+.legend .li{display:inline-flex;align-items:center;gap:8px}
+.legend .sw{width:12px;height:12px;border-radius:2px;flex:none}
+.legend.sub{margin-top:8px;font-size:12px;gap:4px 16px}
+.legend.sub .sw{width:10px;height:10px}
+.anats{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:16px;margin-top:32px}
+.anat{background:var(--surface-2);border:1px solid var(--border);border-radius:var(--r);padding:16px}
+.anat-v{font-size:24px;font-weight:600;line-height:1.25}
+.anat-l{font-size:14px;font-weight:500;color:var(--heading);margin-top:8px}
+.anat-d{font-size:14px;line-height:1.6;margin-top:4px;text-wrap:pretty}
+
+/* tables, per tables.md */
+.tbl-wrap{overflow-x:auto;background:var(--surface);border:1px solid var(--border);border-radius:var(--r);
+  box-shadow:var(--shadow-xs)}
+table{width:100%;border-collapse:collapse;font-size:14px;color:var(--body);text-align:left}
+thead th{font-weight:500;color:var(--body);background:var(--surface-2);padding:12px 24px;
+  border-bottom:1px solid var(--border);white-space:nowrap}
+tbody td,tbody th{padding:16px 24px;border-bottom:1px solid var(--border);background:var(--surface);
+  vertical-align:middle}
+tbody tr:last-child td,tbody tr:last-child th{border-bottom:0}
+tbody th{font-weight:500;color:var(--heading);white-space:nowrap}
+.num{text-align:right;white-space:nowrap}
+td.num b{font-weight:600}
+.mname{display:inline-flex;align-items:center;gap:8px}
+.chip{width:12px;height:12px;border-radius:2px;flex:none;display:inline-block}
+.chip.sm{width:10px;height:10px}
+.mshare{display:flex;align-items:center;gap:12px;min-width:160px}
+.mtrack{flex:1;height:8px;border-radius:var(--r-full);background:var(--surface-3);overflow:hidden}
+.mfill{height:100%;border-radius:var(--r-full)}
+.mpct{width:40px;text-align:right;font-size:14px}
+.insight{display:flex;gap:8px;align-items:baseline;margin-top:16px;font-size:14px;line-height:1.6;max-width:72ch}
+
+/* accordions: projects (separated cards), findings (separated cards), primer (default) */
+.groups,.finds{display:flex;flex-direction:column;gap:8px}
+.grp,.find{background:var(--surface);border:1px solid var(--border);border-radius:var(--r);
+  box-shadow:var(--shadow-xs);overflow:hidden}
+.grp-hd,.find-hd{display:flex;align-items:center;gap:16px;padding:16px 20px;background:var(--surface-2);
+  transition:background-color .15s}
+.grp-hd:hover,.find-hd:hover,details[open]>.grp-hd,details[open]>.find-hd{background:var(--surface-3)}
+.grp-n{display:flex;align-items:center;gap:12px;min-width:0;flex:1}
+.rail{width:8px;height:28px;border-radius:2px;flex:none}
+.grp-tt{min-width:0}
+.grp-t{font-size:16px;font-weight:500;color:var(--heading);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.grp-m{font-size:14px;line-height:1.5}
+.spark{display:flex;align-items:flex-end;gap:2px;height:28px;width:96px;flex:none}
+.sp{flex:1;border-radius:1px}
+.grp-d{text-align:right;width:72px;flex:none}
+.grp-dv{font-size:14px;font-weight:600}
+.grp-dl{font-size:12px}
+.grp-k{font-size:14px;text-align:right;width:88px;flex:none}
+.grp-c{text-align:right;width:112px;flex:none}
+.grp-cv{font-size:16px;font-weight:600;color:var(--heading)}
+.grp-cp{font-size:12px}
+.grp-comp{height:8px;display:flex;margin:16px 20px 0;border-radius:var(--r-full);overflow:hidden;background:var(--surface-3)}
+.grp-body{padding:8px 20px 16px;border-top:0}
+.kid{border-top:1px solid var(--border)}
+.kid:first-child{border-top:0}
+.kid-hd{display:flex;align-items:center;gap:16px;padding:12px 0}
+.kid-n{display:flex;align-items:center;gap:8px;min-width:0;flex:1}
+.kid-t{font-family:var(--mono);font-size:14px;color:var(--heading);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.kid-k{font-size:14px;text-align:right;width:96px;flex:none}
+.kid-c{font-size:14px;font-weight:600;color:var(--heading);text-align:right;width:96px;flex:none}
+.kid-body{padding:0 0 16px 24px}
+.mm{display:grid;grid-template-columns:140px 1fr 88px;gap:12px;align-items:center;padding:6px 0}
+.mm-n{display:flex;align-items:center;gap:8px;min-width:0;font-size:14px}
+.mm-n span:last-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mm-stack{display:flex;height:10px;border-radius:2px;overflow:hidden;background:var(--surface-3)}
+.mm-c{font-size:14px;font-weight:600;text-align:right;color:var(--heading)}
+
+/* 06 rhythm */
+.rhythm{display:grid;grid-template-columns:1fr;gap:24px;align-items:start}
+.hscale{display:flex;align-items:center;gap:6px;font-size:12px}
+.hs{width:16px;height:12px;border-radius:2px;border:1px solid var(--border)}
+.heat{margin-top:16px}
+.heat-row{display:flex;align-items:center;gap:8px;margin-bottom:3px}
+.heat-wd{font-size:12px;width:32px;flex:none}
+.heat-cells{display:flex;gap:2px;flex:1}
+.cell{flex:1;height:16px;border-radius:2px}
+.hticks{display:flex;gap:2px;margin:8px 0 0 40px}
+.ht{flex:1;text-align:center;font-size:12px}
+.heat-note{margin-top:16px;font-size:14px;line-height:1.6}
+.drift{margin-bottom:16px}
+.drift-hd{display:flex;justify-content:space-between;align-items:baseline;margin-bottom:8px;font-size:14px}
+.drift-hd span:first-child{color:var(--heading);font-weight:500}
+.drift-bar{display:flex;height:24px;border-radius:var(--r);overflow:hidden;background:var(--surface-3)}
+.dlegend{display:flex;gap:8px 16px;flex-wrap:wrap;margin-top:8px;font-size:14px}
+.dlegend .li{display:inline-flex;align-items:center;gap:8px}
+.dlegend .sw{width:12px;height:12px;border-radius:2px}
 
 /* 07 review */
-.finds{display:flex;flex-direction:column;gap:9px;margin-top:20px}
-.find{background:var(--panel);border:1px solid var(--line);border-radius:12px;
-  box-shadow:var(--shadow);overflow:hidden}
-.find-hd{display:flex;align-items:center;gap:12px;padding:15px 18px}
-.find-n{font-family:var(--mono);font-size:11px;color:var(--faint);font-variant-numeric:tabular-nums;flex:none}
-.find-t{font-size:14.5px;font-weight:600;letter-spacing:-.012em;flex:1;min-width:0;text-wrap:pretty}
-.find-sev{font-family:var(--mono);font-size:9px;letter-spacing:.1em;text-transform:uppercase;
-  border:1px solid;border-radius:99px;padding:3px 8px;white-space:nowrap;flex:none}
-.find-body{padding:0 18px 18px 42px}
-.find-stat{font-size:13px;color:var(--ink);background:var(--panel2);border-left:2px solid var(--accent);
-  border-radius:0 6px 6px 0;padding:10px 13px;line-height:1.55;text-wrap:pretty}
-.find-why,.find-act{margin-top:14px;font-size:13px;line-height:1.65;color:var(--muted);text-wrap:pretty}
-.find-why .k,.find-act .k{display:block;font-family:var(--mono);font-size:9.5px;letter-spacing:.13em;
-  text-transform:uppercase;color:var(--faint);margin-bottom:5px}
-.oks{margin-top:6px;background:var(--panel2);border:1px solid var(--line2);border-radius:12px;padding:16px 18px}
-.oks-hd{font-family:var(--mono);font-size:9.5px;letter-spacing:.13em;text-transform:uppercase;
-  color:var(--faint);margin-bottom:10px}
-.ok{display:flex;gap:9px;align-items:baseline;font-size:12.5px;color:var(--muted);line-height:1.55;
-  margin-top:6px;text-wrap:pretty}
-.ok b{color:var(--ink);font-weight:600}
-.faq{border-top:1px solid var(--line2)}
-.faq summary{display:flex;gap:10px;align-items:center;padding:13px 2px;font-size:13.5px;
-  font-weight:600;letter-spacing:-.01em;color:var(--ink)}
-.faq p{margin:0 0 15px 22px;font-size:13px;line-height:1.65;color:var(--muted);max-width:74ch;text-wrap:pretty}
+.find-hd .find-n{font-size:14px;color:var(--body);flex:none;width:24px}
+.find-t{font-size:16px;font-weight:500;color:var(--heading);flex:1;min-width:0;text-wrap:pretty}
+.find-body{padding:16px 20px 20px;border-top:1px solid var(--border)}
+.find-stat{font-size:14px;line-height:1.6;color:var(--heading);background:var(--surface-2);
+  border:1px solid var(--border);border-radius:var(--r);padding:12px 16px;text-wrap:pretty}
+.find-why,.find-act{margin-top:16px;font-size:14px;line-height:1.6;max-width:72ch;text-wrap:pretty}
+.find-why .k,.find-act .k{display:block;font-size:12px;font-weight:600;letter-spacing:.4px;
+  text-transform:uppercase;color:var(--heading);margin-bottom:4px}
+.oks{margin-top:8px;background:var(--surface);border:1px solid var(--border);border-radius:var(--r);padding:16px 20px}
+.oks-hd{font-size:14px;font-weight:500;color:var(--heading);margin-bottom:8px}
+.ok{display:flex;gap:8px;align-items:baseline;font-size:14px;line-height:1.6;margin-top:8px;text-wrap:pretty}
+.ok .mk{color:var(--pos)}
+.primer{margin-top:48px}
+.faqs{margin-top:16px;border:1px solid var(--border);border-radius:var(--r);overflow:hidden}
+.faq+.faq{border-top:1px solid var(--border)}
+.faq summary{display:flex;justify-content:space-between;gap:16px;align-items:center;padding:16px 20px;
+  font-size:14px;font-weight:500;color:var(--heading);background:var(--surface-2);transition:background-color .15s}
+.faq summary:hover,.faq[open] summary{background:var(--surface-3)}
+.faq p{padding:16px 20px;font-size:14px;line-height:1.625;background:var(--surface);
+  border-top:1px solid var(--border);max-width:none;text-wrap:pretty}
 
 /* footer */
-footer{margin:80px 0 0;padding-top:28px;border-top:2px solid var(--ink)}
-.fcols{display:grid;grid-template-columns:1fr 1fr;gap:52px}
-.fhd{font-family:var(--mono);font-size:10px;letter-spacing:.14em;text-transform:uppercase;color:var(--faint)}
-.rates{display:grid;grid-template-columns:1fr 1fr;gap:6px 24px;margin-top:14px}
-.rate{font-family:var(--mono);font-size:11.5px;color:var(--muted);font-variant-numeric:tabular-nums}
-.rate .rn{color:var(--ink)}
-.rate .dflt{color:var(--faint)}
-.fnote{margin:18px 0 0;font-size:12px;line-height:1.6;color:var(--muted);max-width:52ch;text-wrap:pretty}
-.fmeth{margin-top:14px;display:flex;flex-direction:column;gap:8px}
-.fmeth div{display:flex;gap:9px;align-items:baseline;font-size:12px;color:var(--muted);line-height:1.5}
+footer{margin-top:64px;padding-top:32px;border-top:1px solid var(--border)}
+.fcols{display:grid;grid-template-columns:1fr;gap:32px}
+.fcols>*,.headline>*,.rhythm>*,.kpis>*,.anats>*,.facts>*{min-width:0}
+.fhd{font-size:16px;font-weight:500;color:var(--heading);margin-bottom:16px}
+.rate-tbl thead th,.rate-tbl tbody td,.rate-tbl tbody th{padding:12px 16px}
+.dflt{color:var(--body);font-weight:400}
+.fnote{margin-top:16px;font-size:14px;line-height:1.6;max-width:72ch;text-wrap:pretty}
+.fmeth{display:grid;gap:8px}
+.fmeth div{display:flex;gap:8px;align-items:baseline;font-size:14px;line-height:1.6}
 
-@media(max-width:900px){
-  .rhythm{grid-template-columns:1fr}
-  .mhead,.mrow{grid-template-columns:120px 1fr 84px 76px}
-  .mhead .h-out,.mrow .mout{display:none}
-  .grp-hd{grid-template-columns:1fr 78px 92px}
+/* tablet */
+@media(min-width:768px){
+  .wrap{padding:48px 24px 96px}
+  section{padding-top:48px}
+  h1{font-size:40px}
+  h2{font-size:36px;line-height:1.2}
+  h3{font-size:20px}
+  .hright{align-items:flex-end}
+  .rangebox{text-align:right}
+}
+/* desktop */
+@media(min-width:1024px){
+  section{padding-top:64px}
+  h1{font-size:60px;line-height:1;letter-spacing:-.8px}
+  h2{font-size:44px;line-height:1.15}
+  .headline{grid-template-columns:minmax(0,1.6fr) minmax(300px,1fr);gap:48px}
+  .rhythm{grid-template-columns:minmax(0,1.5fr) minmax(0,1fr)}
+  .fcols{grid-template-columns:1.4fr 1fr;gap:48px}
+}
+/* narrow: drop secondary columns, thin the day labels */
+@media(max-width:899px){
   .spark,.grp-k{display:none}
 }
-@media(max-width:720px){
-  .wrap{padding:36px 18px 64px}
-  h1{font-size:36px}
-  .verdict h2{font-size:28px}
-  .sec-head h2{font-size:23px}
-  .fcols{grid-template-columns:1fr;gap:32px}
-  .rates{grid-template-columns:1fr}
-  .mm{grid-template-columns:100px 1fr 66px}
-  .legend.sub{padding-left:0}
+@media(max-width:639px){
+  .grp-d{display:none}
+  .grp-c{width:auto}
+  .kid-k{display:none}
+  .mm{grid-template-columns:96px 1fr 72px}
+  .kid-body{padding-left:8px}
   .chart{gap:2px}.xaxis{gap:2px}
-  .plot{gap:12px}
+  .xlab:nth-child(even) .xd,.xw{visibility:hidden}
+  .xw{display:none}
+  .bar-lbl{display:none}
+  .plot{gap:8px}
 }
 @media (prefers-reduced-motion:reduce){*{transition:none!important}}
+@media (forced-colors:active){.chip,.sw,.rail,.seg,.bar-col,.cell,.hs{forced-color-adjust:none}}
 </style>
 </head>
 <body>
@@ -1949,75 +1974,76 @@ footer{margin:80px 0 0;padding-top:28px;border-top:2px solid var(--ink)}
 
   <header class="top">
     <div>
-      <div class="eyebrow">MountainLabs.ai &nbsp;&middot;&nbsp; Claude Code Telemetry</div>
+      <div class="eyebrow">MountainLabs.ai &middot; Claude Code telemetry</div>
       <h1>Token &amp; Cost Report</h1>
       <p class="lede">Estimated spend reconstructed from the Claude Code session transcripts on this machine. Nothing left your computer to build this page.</p>
     </div>
     <div class="hright">
-      <div class="themebar" role="group" aria-label="Color theme">
+      <div class="themebar" role="radiogroup" aria-label="Colour theme">
         <input class="vh" type="radio" name="theme" id="t-auto" checked>
-        <label for="t-auto">auto</label>
+        <label for="t-auto">Auto</label>
         <input class="vh" type="radio" name="theme" id="t-light">
-        <label for="t-light">light</label>
+        <label for="t-light">Light</label>
         <input class="vh" type="radio" name="theme" id="t-dark">
-        <label for="t-dark">dark</label>
+        <label for="t-dark">Dark</label>
       </div>
       <div class="rangebox">
         <div class="r">__RANGE__</div>
-        <div class="s">__SPANDAYS__ calendar days &nbsp;&middot;&nbsp; __ACTIVEDAYS__ with activity &nbsp;&middot;&nbsp; __RESPONSES__ responses</div>
+        <div class="s">__SPANDAYS__ calendar days &middot; __ACTIVEDAYS__ with activity &middot; __RESPONSES__ responses</div>
       </div>
     </div>
   </header>
 
-  <div class="note">
+  <main>
+  <div class="alert alert-warn" role="note">
     <span class="tag">Estimate</span>
     <span>List-price math applied to local token counts &mdash; <b>not your Anthropic invoice</b>. Each reply is priced at its model&rsquo;s published rates, with 5-minute and 1-hour cache writes priced separately. Deduplicated by message ID. Official figures live at console.anthropic.com.</span>
   </div>
 
   __PLAN__
 
-  <section style="margin:52px 0 0;border-top:1px solid var(--line);padding-top:36px">
-    <div class="snum">01 &nbsp;&middot;&nbsp; The headline</div>
-    <div class="headline">
+  <section aria-labelledby="s1">
+    <div class="eyebrow">01 &middot; The headline</div>
+    <div class="headline" style="margin-top:16px">
       <div class="verdict">
-        <h2>__VERDICT_TITLE__</h2>
+        <h2 id="s1">__VERDICT_TITLE__</h2>
         <p>__VERDICT_BODY__</p>
         <div class="facts">__FACTS__</div>
       </div>
-      <div class="pacecard">
-        <div class="pace-lbl">Pace</div>
-        <div class="pace-big"><div class="v">__PACE__</div><div class="u">/ 30 days</div></div>
-        <div class="pace-sub">Extrapolated from the trailing 7-day average of <b>__RATE7__</b>/day.</div>
+      <div class="card">
+        <h3 class="pace-lbl">Pace</h3>
+        <div class="pace-big"><div class="v">__PACE__</div><div class="u">per 30 days</div></div>
+        <p class="pace-sub">Extrapolated from the trailing 7-day average of <b>__RATE7__</b>/day.</p>
         <div class="pace-rule"></div>
         __PACEROWS__
       </div>
     </div>
+    <div class="kpis">__KPIS__</div>
   </section>
 
-  <div class="kpis">__KPIS__</div>
-
-  <section>
+  <section aria-labelledby="s2">
     <div class="sec-head wide">
-      <div style="max-width:620px">
-        <div class="snum">02 &nbsp;&middot;&nbsp; Cadence</div>
-        <h2>Where the days went</h2>
+      <div>
+        <div class="eyebrow">02 &middot; Cadence</div>
+        <h2 id="s2">Where the days went</h2>
         <p class="desc">Every calendar day in the window, including the quiet ones. The line is a trailing 7-day mean.</p>
       </div>
-      <div class="chart-legend">
-        <span class="k"><span class="sw" style="background:var(--mc1)"></span>daily</span>
-        <span class="k"><span class="sw" style="height:2px;border-radius:0;background:var(--accent)"></span>7-day mean</span>
-        <span class="k"><span class="sw" style="height:0;border-radius:0;border-top:1px dashed var(--faint)"></span>window mean</span>
+      <div class="chart-legend" aria-hidden="true">
+        <span class="k"><span class="sw" style="background:var(--mc1)"></span>Daily</span>
+        <span class="k"><span class="sw" style="background:var(--accent)"></span>Peak day</span>
+        <span class="k"><span class="sw" style="height:3px;border-radius:0;background:var(--accent)"></span>7-day mean</span>
+        <span class="k"><span class="sw" style="height:0;border-radius:0;border-top:2px dashed var(--body)"></span>Window mean</span>
       </div>
     </div>
-    <div class="panel chart-body">
-      <div class="plot">
-        <div class="yaxis">__YTICKS__</div>
-        <div class="plotarea">
+    <div class="card">
+      <div class="plot" role="img" aria-label="Daily spend bar chart. The notes below the chart summarise it.">
+        <div class="yaxis" aria-hidden="true">__YTICKS__</div>
+        <div class="plotarea" aria-hidden="true">
           <div class="chart">
             __BARS__
             <svg viewBox="0 0 100 100" preserveAspectRatio="none" class="overlay" aria-hidden="true">
-              <line x1="0" y1="__MEANY__" x2="100" y2="__MEANY__" stroke="var(--faint)" stroke-width="1" stroke-dasharray="4 4" vector-effect="non-scaling-stroke"></line>
-              <polyline points="__TRENDPTS__" fill="none" stroke="var(--accent)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke"></polyline>
+              <line x1="0" y1="__MEANY__" x2="100" y2="__MEANY__" stroke="var(--body)" stroke-width="1.5" stroke-dasharray="4 4" vector-effect="non-scaling-stroke"></line>
+              <polyline points="__TRENDPTS__" fill="none" stroke="var(--accent)" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke"></polyline>
             </svg>
           </div>
           <div class="xaxis">__DAYLABELS__</div>
@@ -2027,64 +2053,66 @@ footer{margin:80px 0 0;padding-top:28px;border-top:2px solid var(--ink)}
     </div>
   </section>
 
-  <section>
+  <section aria-labelledby="s3">
     <div class="sec-head">
-      <div class="snum">03 &nbsp;&middot;&nbsp; Anatomy of the bill</div>
-      <h2>You are not paying for output. You are paying for context.</h2>
+      <div class="eyebrow">03 &middot; Anatomy of the bill</div>
+      <h2 id="s3">You are not paying for output. You are paying for context.</h2>
       <p class="desc">The same four token types, weighted two ways: by volume, then by dollars. The gap between the bars is the story.</p>
     </div>
-    <div class="panel anat-body">
+    <div class="card">
       __COMPBARS__
       __TOKEN_LEGEND__
       <div class="anats">__ANATOMY__</div>
     </div>
   </section>
 
-  <section>
+  <section aria-labelledby="s4">
     <div class="sec-head">
-      <div class="snum">04 &nbsp;&middot;&nbsp; Model economics</div>
-      <h2>What each model actually costs you</h2>
+      <div class="eyebrow">04 &middot; Model economics</div>
+      <h2 id="s4">What each model actually costs you</h2>
       <p class="desc">Share of spend, then the number list prices hide: all-in dollars per thousand tokens of real output, context overhead included.</p>
     </div>
-    <div class="panel mbody">
-      <div class="mhead"><div>Model</div><div>Share of spend</div><div class="r">Spend</div>
-        <div class="r h-out">Output</div><div class="r">$ / 1K out</div></div>
-      __MODELROWS__
-      <div class="insight"><span class="mk">&#9656;</span><span>__MODEL_INSIGHT__</span></div>
+    <div class="tbl-wrap">
+      <table>
+        <caption class="vh">Cost by model</caption>
+        <thead><tr><th scope="col">Model</th><th scope="col">Share of spend</th>
+          <th scope="col" class="num">Spend</th><th scope="col" class="num">Output tokens</th>
+          <th scope="col" class="num">$ per 1K output</th></tr></thead>
+        <tbody>__MODELROWS__</tbody>
+      </table>
     </div>
+    <p class="insight"><span class="mk" aria-hidden="true">&#9656;</span><span>__MODEL_INSIGHT__</span></p>
   </section>
 
-  <section>
+  <section aria-labelledby="s5">
     <div class="sec-head">
-      <div class="snum">05 &nbsp;&middot;&nbsp; Projects</div>
-      <h2>Spend by workstream</h2>
+      <div class="eyebrow">05 &middot; Projects</div>
+      <h2 id="s5">Spend by workstream</h2>
       <p class="desc">Folded into the folder tree they came from, so the number you can defend to a client sits at the top level. Open a row for its session paths; open a path for its token split.</p>
     </div>
     <div class="groups">__GROUPS__</div>
   </section>
 
-  <section>
-    <div class="sec-head wide">
-      <div style="max-width:620px">
-        <div class="snum">06 &nbsp;&middot;&nbsp; Rhythm &amp; drift</div>
-        <h2>When you burn, and what you burn it on</h2>
-        <p class="desc">The same spend bucketed two more ways: by local hour of the week, and by calendar week per model.</p>
-      </div>
+  <section aria-labelledby="s6">
+    <div class="sec-head">
+      <div class="eyebrow">06 &middot; Rhythm &amp; drift</div>
+      <h2 id="s6">When you burn, and what you burn it on</h2>
+      <p class="desc">The same spend bucketed two more ways: by local hour of the week, and by calendar week per model.</p>
     </div>
     <div class="rhythm">
       <div class="card">
         <div class="card-hd">
-          <div class="card-t">Hour of day &times; weekday</div>
-          <div class="hscale"><span>cool</span>__HEATSCALE__<span>hot</span></div>
+          <h3>Hour of day &times; weekday</h3>
+          <div class="hscale" aria-hidden="true"><span>Low</span>__HEATSCALE__<span>High</span></div>
         </div>
-        <div class="heat">
+        <div class="heat" role="img" aria-label="Heatmap of spend by weekday and hour. __HEATNOTE__">
           __HEAT__
-          <div class="hticks">__HOURTICKS__</div>
+          <div class="hticks" aria-hidden="true">__HOURTICKS__</div>
         </div>
         <p class="heat-note">__HEATNOTE__</p>
       </div>
       <div class="card">
-        <div class="card-t">Model mix drift</div>
+        <h3>Model mix drift</h3>
         <p class="card-p">Share of weekly spend. Watch the expensive tiers creep upward.</p>
         __DRIFT__
         <div class="dlegend">__DRIFT_LEGEND__</div>
@@ -2092,31 +2120,39 @@ footer{margin:80px 0 0;padding-top:28px;border-top:2px solid var(--ink)}
     </div>
   </section>
 
-  <section>
+  <section aria-labelledby="s7">
     <div class="sec-head">
-      <div class="snum">07 &nbsp;&middot;&nbsp; Review</div>
-      <h2>What to change, and why</h2>
+      <div class="eyebrow">07 &middot; Review</div>
+      <h2 id="s7">What to change, and why</h2>
       <p class="desc">Generated from the numbers above, not a checklist &mdash; each item below fired because something in <em>your</em> usage triggered it, and carries the evidence that set it off. Ordered by how much it would move.</p>
     </div>
     <div class="finds">__FINDINGS__</div>
 
-    <div style="margin-top:34px">
-      <div class="snum">Plain-language primer</div>
-      <div style="margin-top:12px;border-bottom:1px solid var(--line2)">__PRIMER__</div>
+    <div class="primer">
+      <h3>Plain-language primer</h3>
+      <div class="faqs">__PRIMER__</div>
     </div>
   </section>
+  </main>
 
   <footer>
     <div class="fcols">
       <div>
-        <div class="fhd">Rates applied &mdash; $ per 1M tokens</div>
-        <div class="rates">__RATES__</div>
-        <p class="fnote">Cache writes bill at 1.25&times; the input price (5-minute) or 2&times; (1-hour). Cache reads cost 0.025&times;&ndash;0.1&times; the input price, depending on the model. Fast mode, US-only processing and long Haiku&nbsp;5.5 prompts use their own published prices. Web search is billed at $10 per 1,000 searches. Unknown model IDs are priced as Opus&nbsp;5.5 and flagged above.</p>
+        <h2 class="fhd">Rates applied ($ per 1M tokens)</h2>
+        <div class="tbl-wrap">
+          <table class="rate-tbl">
+            <thead><tr><th scope="col">Model</th><th scope="col" class="num">Input</th>
+              <th scope="col" class="num">Cache write 5&nbsp;min</th><th scope="col" class="num">Cache write 1&nbsp;h</th>
+              <th scope="col" class="num">Cache read</th><th scope="col" class="num">Output</th></tr></thead>
+            <tbody>__RATES__</tbody>
+          </table>
+        </div>
+        <p class="fnote">Cache writes bill at 1.25&times; the input price (5-minute) or 2&times; (1-hour). Cache reads cost 0.025&times;&ndash;0.1&times; the input price, depending on the model. Fast mode, US-only processing and long Haiku&nbsp;5.5 prompts use their own published prices. Web search is billed at $10 per 1,000 searches. Unknown model IDs are priced as Opus&nbsp;5.5 and marked &ldquo;default&rdquo;.</p>
       </div>
       <div>
-        <div class="fhd">How this was counted</div>
+        <h2 class="fhd">How this was counted</h2>
         <div class="fmeth">__METHOD__</div>
-        <p class="fnote">Everything on this page is computed from the token counts already present in <code class="mono">~/.claude/projects</code>. Generated by claude-usage-report &nbsp;&middot;&nbsp; <a href="https://mountainlabs.ai">MountainLabs.ai</a></p>
+        <p class="fnote">Everything on this page is computed from the token counts already present in <code>~/.claude/projects</code>. Generated by claude-usage-report &middot; <a href="https://mountainlabs.ai">MountainLabs.ai</a></p>
       </div>
     </div>
   </footer>
@@ -2151,7 +2187,7 @@ def build_html(data, days):
     issues, healthy = review(data, a, plan, groups_ranked)
 
     method = "\n".join(
-        '<div><span class="mk">&#9656;</span><span>{}</span></div>'.format(esc(t)) for t in [
+        '<div><span class="mk" aria-hidden="true">&#9656;</span><span>{}</span></div>'.format(esc(t)) for t in [
             "{:,} model responses across {:,} session transcripts, de-duplicated by message ID.".format(
                 data["responses"], data["sessions"]),
             "Timestamps converted to local time before day, weekday and hour bucketing.",
