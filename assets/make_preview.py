@@ -155,8 +155,8 @@ def fake_plan(*_):
         "kind": "subscription",
         "label": "Claude subscription",
         "limits": [
-            {"label": "5-hour window", "pct": 31.0, "resets_at": None},
-            {"label": "7-day window", "pct": 58.0, "resets_at": None},
+            {"label": "5-hour limit", "pct": 31.0, "resets_at": None},
+            {"label": "7-day limit", "pct": 58.0, "resets_at": None},
         ],
         "limits_age_h": 2.0,
         "extra_usage": None,
