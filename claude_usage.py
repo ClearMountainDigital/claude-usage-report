@@ -699,6 +699,8 @@ def collect(claude_dir, days):
         # Pointed at ~/.claude (or a copy): only projects/ holds the session logs.
         claude_dir = os.path.join(claude_dir, "projects")
     files = glob.glob(os.path.join(claude_dir, "**", "*.jsonl"), recursive=True)
+    # Pointed at one project's folder: its session logs sit right in it.
+    one_project = bool(glob.glob(os.path.join(claude_dir, "*.jsonl")))
     if not files:
         return None
 
@@ -729,12 +731,15 @@ def collect(claude_dir, days):
     session_cost = defaultdict(float)
     events = []                                     # (utc datetime, cost) per reply
     proj_cwds = defaultdict(Counter)                # project -> folders its logs ran in
+    limit_seen = set()                              # replies already in `events`
 
     for f in files:
         # <project>/<session>.jsonl, or <project>/<session>/subagents/<agent>.jsonl
         parts = os.path.relpath(f, claude_dir).split(os.sep)
         # --claude-dir may point above the projects folder (~/.claude, or a backup of it).
-        if "projects" in parts[:-2]:
+        if one_project:
+            parts = [os.path.basename(os.path.normpath(claude_dir))] + parts
+        elif "projects" in parts[:-2]:
             parts = parts[parts.index("projects") + 1:]
         proj = parts[0] if len(parts) > 1 else os.path.basename(claude_dir)
         # Subagent logs sit in <project>/<session>/subagents/: they belong to that session.
@@ -783,9 +788,12 @@ def collect(claude_dir, days):
                     if not (mid and key in file_seen):
                         file_seen.add(key)
                         earlier_turns[reply_lane(f, obj, run[0])] += 1
-                    if not (mid and key in seen):
+                    # Only the limit periods use replies from before the period. Their
+                    # own set keeps a reply whose later lines fall inside the period
+                    # from being taken for a copy there.
+                    if not (mid and key in limit_seen):
                         if mid:
-                            seen.add(key)
+                            limit_seen.add(key)
                         if dt >= limit_from:
                             # The 5-hour and 7-day periods reach back past a short --days.
                             r = reply_price(msg, usage)
@@ -850,7 +858,10 @@ def collect(claude_dir, days):
                 lane_cost["subagent" if obj.get("isSidechain") else "main"] += cost
                 session_turns[(proj, sid)] += 1
                 session_cost[(proj, sid)] += cost
-                events.append((dt, cost))
+                if not (mid and key in limit_seen):
+                    events.append((dt, cost))
+                if mid:
+                    limit_seen.add(key)
                 # Context = everything re-read or written this turn, minus output.
                 ctx = toks["cache_read"] + toks["cache_write"] + toks["input"]
                 # Depth within its own conversation: older logs keep subagent

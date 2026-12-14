@@ -952,5 +952,49 @@ class TwelfthReview(unittest.TestCase):
         self.assertEqual(both, beside)
 
 
+class ThirteenthReview(unittest.TestCase):
+    def test_one_project_folder_keeps_its_subagents(self):
+        tmp = tempfile.mkdtemp(prefix="cur-oneproj-")
+        try:
+            proj = os.path.join(tmp, "-Users-me-app")
+            write_replies(os.path.join(proj, "s1.jsonl"), [("s1", None)] * 2)
+            write_replies(os.path.join(proj, "s1", "subagents", "agent-a.jsonl"),
+                          [("s1", "a")] * 2)
+            saved = cu.resolve_project_path
+            cu.resolve_project_path = lambda encoded: (None, encoded)
+            try:
+                data = cu.collect(proj, 7)
+            finally:
+                cu.resolve_project_path = saved
+        finally:
+            shutil.rmtree(tmp)
+        self.assertEqual(len(data["projects"]), 1)
+        self.assertEqual(data["sessions"], 1)
+
+    def test_reply_across_the_first_midnight_is_counted_once(self):
+        tmp = tempfile.mkdtemp(prefix="cur-cross-")
+        try:
+            first = datetime.now().astimezone().date() - timedelta(days=2)
+            midnight = datetime.combine(first, datetime.min.time()).astimezone()
+            path = os.path.join(tmp, "p", "s.jsonl")
+            os.makedirs(os.path.dirname(path))
+            with open(path, "w", encoding="utf-8") as fh:
+                for when, part in ((midnight - timedelta(seconds=1), "thinking"),
+                                   (midnight + timedelta(seconds=1), "text")):
+                    fh.write(json.dumps({
+                        "timestamp": when.astimezone(timezone.utc).isoformat()
+                        .replace("+00:00", "Z"),
+                        "message": {"id": "m1", "model": "claude-opus-5-5",
+                                    "content": [{"type": part}],
+                                    "usage": {"input_tokens": 0, "output_tokens": 1_000_000}}})
+                             + "\n")
+            data = cu.collect(tmp, 3)
+        finally:
+            shutil.rmtree(tmp)
+        self.assertEqual(data["responses"], 1)
+        self.assertAlmostEqual(data["grand_cost"], 20.0)
+        self.assertAlmostEqual(data["windows"]["seven_day"]["current"], 20.0)
+
+
 if __name__ == "__main__":
     unittest.main()
