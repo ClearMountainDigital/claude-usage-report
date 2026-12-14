@@ -113,8 +113,8 @@ DISPLAY_NAMES = {
 N_MODEL_COLORS = 6
 
 TOKEN_TYPES = ["output", "input", "cache_write", "cache_read"]
-TOKEN_LABELS = {"output": "output", "input": "input",
-                "cache_write": "cache write", "cache_read": "cache read"}
+TOKEN_LABELS = {"output": "written by Claude", "input": "new input",
+                "cache_write": "saved to the cache", "cache_read": "re-read from the cache"}
 TOKEN_COLORS = {"output": "var(--mc2)", "input": "var(--mc5)",
                 "cache_write": "var(--mc3)", "cache_read": "var(--mc1)"}
 
@@ -279,14 +279,14 @@ def parse_reset(value):
 
 def detect_plan():
     """Best-effort ('kind', 'label', utilization dict) for the local install."""
-    plan = {"kind": "unknown", "label": "Unknown billing", "limits": [],
+    plan = {"kind": "unknown", "label": "Billing unknown", "limits": [],
             "limits_age_h": None, "extra_usage": None}
     try:
         with open(os.path.join(str(Path.home()), ".claude.json"), encoding="utf-8") as fh:
             cfg = json.load(fh)
     except (OSError, ValueError):
         if os.environ.get("ANTHROPIC_API_KEY"):
-            plan.update(kind="api", label="API key (from environment)")
+            plan.update(kind="api", label="API key")
         return plan
 
     billing = ((cfg.get("oauthAccount") or {}).get("billingType") or "").lower()
@@ -297,7 +297,7 @@ def detect_plan():
     elif billing:
         plan["kind"], plan["label"] = "other", billing.replace("_", " ").title()
     elif os.environ.get("ANTHROPIC_API_KEY"):
-        plan.update(kind="api", label="API key (from environment)")
+        plan.update(kind="api", label="API key")
 
     cached = cfg.get("cachedUsageUtilization") or {}
     util = cached.get("utilization") or {}
@@ -307,9 +307,9 @@ def detect_plan():
                                          - fetched / 1000.0) / 3600.0)
     # Only the windows Claude Code actually populates; the rest are nulls.
     now = datetime.now(timezone.utc)
-    for key, label, hours in (("five_hour", "5-hour window", 5), ("seven_day", "7-day window", 168),
-                              ("seven_day_opus", "7-day Opus", 168),
-                              ("seven_day_sonnet", "7-day Sonnet", 168)):
+    for key, label, hours in (("five_hour", "5-hour limit", 5), ("seven_day", "7-day limit", 168),
+                              ("seven_day_opus", "7-day Opus limit", 168),
+                              ("seven_day_sonnet", "7-day Sonnet limit", 168)):
         row = util.get(key)
         if not isinstance(row, dict):
             continue
@@ -482,7 +482,13 @@ def group_for(resolved, encoded, base):
     if base and path == base and not extra:
         return ("{} (unscoped)".format(_folder_name(base)), _folder_name(base))
     if base and _under(path, base):
-        segs = os.path.relpath(path, base).split(os.sep) if path != base else []
+        home = str(Path.home())
+        if _under(path, home) and _under(home, base) and home != base:
+            # The base sits above the home folder: show the home folder as "~",
+            # never by its name (the user name).
+            segs = ["~"] + (os.path.relpath(path, home).split(os.sep) if path != home else [])
+        else:
+            segs = os.path.relpath(path, base).split(os.sep) if path != base else []
         if extra:
             segs = segs + [extra]
         segs = _tidy_segments([s for s in segs if s and s != "."])
@@ -558,6 +564,7 @@ def collect(claude_dir, days):
     model_turns = defaultdict(int)
     turn_bands = {b: {"ctx": 0, "n": 0, "cost": 0.0} for b in TURN_BANDS}
     session_turns = defaultdict(int)                # file -> turns, for shape analysis
+    earlier_turns = defaultdict(int)                # file -> replies before the window
     session_cost = defaultdict(float)
     events = []                                     # (utc datetime, cost) per reply
 
@@ -589,6 +596,14 @@ def collect(claude_dir, days):
                 except ValueError:
                     continue
                 if dt < cutoff:
+                    # Not counted, but it still sets how deep later replies sit
+                    # in their session.
+                    mid = msg.get("id")
+                    key = (mid, usage.get("output_tokens"))
+                    if not (mid and key in seen) and not str(msg.get("model") or "").startswith("<"):
+                        if mid:
+                            seen.add(key)
+                        earlier_turns[f] += 1
                     continue
                 mid = msg.get("id")
                 key = (mid, usage.get("output_tokens"))
@@ -663,7 +678,7 @@ def collect(claude_dir, days):
                 events.append((dt, cost))
                 # Context = everything re-read or written this turn, minus output.
                 ctx = toks["cache_read"] + toks["cache_write"] + toks["input"]
-                n = session_turns[f]
+                n = earlier_turns[f] + session_turns[f]
                 for band in TURN_BANDS:
                     if band[0] <= n <= band[1]:
                         b = turn_bands[band]
@@ -800,30 +815,33 @@ def verdict(a, data):
     early, late = a["half"], n - a["half"]
 
     if n < 2:
-        return ("One day of activity so far.",
-                "{} on {}. Run the report again after a few more days to see a trend."
-                .format(fmt_cost(a["max_day"]), fmt_day(a["peak_date"])))
+        return ("You've Only Used Claude Code on One Day So Far",
+                "That day was {} and cost {}. Run the report again in a few days to "
+                "see a trend.".format(fmt_day(a["peak_date"]), fmt_cost(a["max_day"])))
     if first_half <= 0:
-        title = "All of this window's spend landed in its second half."
+        title = "All of This Period's Cost Came in the Second Half"
     elif ratio >= 2:
-        title = "Spend more than doubled in the second half of this window."
+        title = "Your Daily Cost More Than Doubled in the Second Half"
     elif ratio >= 1.25:
-        title = "Spend is climbing — the back half cost {} the front per day.".format(fmt_mult(ratio))
+        title = "Your Daily Cost Is Going Up: the Second Half Cost {} the First".format(
+            fmt_mult(ratio))
     elif ratio <= 0.6:
-        title = "Spend is cooling — the back half cost {} the front per day.".format(fmt_mult(ratio))
+        title = "Your Daily Cost Is Going Down: the Second Half Cost {} the First".format(
+            fmt_mult(ratio))
     elif ratio <= 0.8:
-        title = "Spend eased off in the second half of this window."
+        title = "Your Daily Cost Eased Off in the Second Half"
     else:
-        title = "Spend held roughly steady across this window."
+        title = "Your Daily Cost Stayed About the Same"
 
-    tail = ("That is a trend, not a spike." if a["peak_i"] >= n - max(2, n // 3)
-            else "The peak sits mid-window, so the trend is flatter than the top line suggests.")
-    body = ("The first {} days cost {}. The last {} cost {}{}, with the single most "
-            "expensive day, {} on {}, landing {}. {}").format(
+    near_end = a["peak_i"] >= n - max(2, n // 3)
+    tail = ("So this is a real trend, not a one-off." if near_end
+            else "Your busiest day was in the middle, so the trend is flatter than it looks.")
+    body = ("The first {} days cost {}. The last {} cost {}{}. Your busiest day was {}, "
+            "at {}, {}. {}").format(
         early, fmt_cost(first_half), late, fmt_cost(last_half),
-        " — {} as much per day".format(fmt_mult(ratio)) if first_half > 0 else "",
-        fmt_cost(a["max_day"]), fmt_day(a["peak_date"]),
-        "last" if a["peak_i"] >= n - max(2, n // 3) else "mid-window", tail)
+        ", or {} as much per day".format(fmt_mult(ratio)) if first_half > 0 else "",
+        fmt_day(a["peak_date"]), fmt_cost(a["max_day"]),
+        "near the end" if near_end else "in the middle", tail)
     return title, body
 
 
@@ -889,29 +907,29 @@ def check_model_tier(data, a, plan):
     best = max(peers, key=lambda m: ms[m]["per_turn"])
     b = ms[best]
     saving = 0.5 * t["turns"] * (t["per_turn"] - b["per_turn"])
-    ctx_note = ("a similar average context" if b["avg_ctx"] < t["avg_ctx"] * 1.15
-                else "an even larger average context")
+    ctx_note = ("about as much to read" if b["avg_ctx"] < t["avg_ctx"] * 1.15
+                else "even more to read")
     cheaper = min(peers, key=lambda m: ms[m]["per_turn"])
     tail = ""
     if cheaper != best:
-        tail = (" {} is cheaper still at {}/turn if the work is routine."
+        tail = (" {} costs even less, at {} a reply, if the work is simple."
                 .format(display_name(cheaper), "${:,.3f}".format(ms[cheaper]["per_turn"])))
     return Finding(
         "model-tier", "high",
-        "{} is your most expensive habit".format(display_name(top)),
-        "{} of turns but {} of spend — {}/turn against {}/turn on {}, which carried "
-        "{} ({} vs {})".format(
+        "{} Is Your Most Expensive Habit".format(display_name(top)),
+        "{} of your replies but {} of the cost: {} a reply, against {} a reply on {}, "
+        "which had {} ({} vs {} tokens)".format(
             fmt_pct(t["turns"] / data["responses"] * 100),
             fmt_pct(t["cost"] / data["grand_cost"] * 100),
             "${:,.3f}".format(t["per_turn"]), "${:,.3f}".format(b["per_turn"]),
             display_name(best), ctx_note,
             fmt_tokens(t["avg_ctx"]), fmt_tokens(b["avg_ctx"])),
-        "Both models were handling context of a comparable size, so most of that gap "
-        "is the published rate rather than harder work. A model only earns its tier "
-        "when the task genuinely needs the extra capability.",
-        "Use /model to drop to {} for routine work, keeping {} for genuinely hard or "
-        "long-horizon tasks. Moving half those turns would save roughly {} — about {} "
-        "of everything here.{}".format(
+        "Both models were reading about the same amount, so most of the difference is "
+        "the price, not harder work. A pricier model is only worth it when the task "
+        "really needs it.",
+        "Type /model to switch to {} for everyday work, and keep {} for hard or long "
+        "tasks. Moving half of those replies would save about {}, around {} of the "
+        "total.{}".format(
             display_name(best), display_name(top), fmt_cost0(saving),
             fmt_pct(saving / data["grand_cost"] * 100), tail),
         impact=saving / data["grand_cost"])
@@ -930,17 +948,18 @@ def check_context_growth(data, a, plan):
     deep = sum(v["cost"] for b, v in data["turn_bands"].items() if b[0] > 25)
     return Finding(
         "context-growth", "high" if late / early >= 3 else "medium",
-        "Long sessions get expensive per turn",
-        "context grows from {} early in a session to {} deep in one — {} more "
-        "per turn for the same work".format(
-            fmt_tokens(early), fmt_tokens(late), fmt_mult(late / early)),
-        "Every turn re-reads the whole conversation. That re-reading is cheap per "
-        "token but you pay it on every single turn, so a long session quietly "
-        "multiplies the cost of each new question.",
-        "Use /clear between unrelated tasks instead of continuing one long session, "
-        "and /compact at natural boundaries. Delegating search-heavy work to "
-        "subagents helps too — they run in their own context and hand back only a "
-        "summary. Turns past #25 are {} of your spend.".format(
+        "Long Sessions Cost More per Reply",
+        "Claude reads about {} tokens for each reply early in a session and about {} "
+        "deep into one, so later replies cost {} as much for the same kind of "
+        "work".format(fmt_tokens(early), fmt_tokens(late), fmt_mult(late / early)),
+        "Every time Claude replies, it re-reads the whole conversation so far. Each "
+        "re-read is cheap, but it happens on every reply, so a long session quietly "
+        "makes every new question cost more.",
+        "Type /clear when you move on to an unrelated task, instead of carrying on in "
+        "one long session, and /compact at natural break points. Handing search-heavy "
+        "work to subagents (helpers Claude starts for a side task) helps too: they "
+        "work separately and send back only a summary. Replies after the 25th in a "
+        "session make up {} of your total.".format(
             fmt_pct(deep / data["grand_cost"] * 100)),
         impact=min(0.35, deep / data["grand_cost"] * 0.3))
 
@@ -956,15 +975,15 @@ def check_concentration(data, a, plan, groups):
     runner = groups[1]
     return Finding(
         "concentration", "medium",
-        "One workstream is most of your usage",
-        "{} accounts for {} of all spend ({}) — {} more than {}, the next "
-        "largest, across {} workstreams total".format(
+        "One Project Is Most of Your Use",
+        "{} is {} of the total ({}), {} as much as {}, the next biggest, out of {} "
+        "projects".format(
             name, fmt_pct(share * 100), fmt_cost(cost),
             fmt_mult(safe_div(cost, runner[1], 1.0)), runner[0], len(groups)),
-        "Habits are easier to change in one place than everywhere at once. When a "
-        "single project dominates, tuning how you work there moves the whole number.",
-        "Start any change — model choice, session hygiene — in {} before rolling it "
-        "out anywhere else.".format(name),
+        "It's easier to change habits in one place than everywhere at once. When one "
+        "project is most of your use, changing how you work there moves the whole total.",
+        "Try any change, like a different model or shorter sessions, in {} "
+        "first.".format(name),
         impact=share * 0.15)
 
 
@@ -978,21 +997,23 @@ def check_cache(data, a, plan):
     pct = safe_div(data["cache_saved"], data["grand_cost"] + data["cache_saved"]) * 100
     if ratio >= 8:
         return Finding(
-            "cache", "good", "Caching is working well",
-            "{:.0f} tokens read from cache for every 1 written — {} off list "
-            "prices".format(ratio, fmt_pct(pct)),
-            "Repeated context is cached and re-read at a small fraction of the normal "
-            "price (a tenth to a fortieth, depending on the model). A high read-to-write ratio means your sessions are long enough "
-            "for that cache to pay off.",
-            "Nothing to do here — this is already close to the best case.")
+            "cache", "good", "Caching Is Working Well",
+            "Claude re-read {:.0f} tokens from the cache for every 1 it saved there, "
+            "which took {} off the price".format(ratio, fmt_pct(pct)),
+            "Claude saves the parts of a conversation it will need again (that's the "
+            "cache) and re-reads them later for a small part of the normal price: "
+            "between a tenth and a fortieth, depending on the model. Lots of re-reading "
+            "for each save means your sessions run long enough for that to pay off.",
+            "Nothing to change here. This is close to the best case.")
     return Finding(
-        "cache", "medium", "Cache isn't paying off yet",
-        "only {:.1f} tokens read per token written into cache".format(ratio),
-        "Starting a session writes its context into cache at a small premium; you "
-        "earn that back on later turns, which re-read it cheaply. Lots of very "
-        "short sessions pay the premium without collecting the refund.",
-        "Ask follow-ups in the same session rather than restarting, and prefer "
-        "resuming a session over opening a fresh one for related work.",
+        "cache", "medium", "Caching Isn't Paying Off Yet",
+        "Claude re-reads only {:.1f} tokens from the cache for every 1 it saves "
+        "there".format(ratio),
+        "Saving to the cache costs a little more than normal input. You get that back "
+        "when later replies re-read it cheaply. Lots of very short sessions pay the "
+        "extra but don't last long enough to get it back.",
+        "Ask follow-up questions in the same session instead of starting a new one, "
+        "and pick up an earlier session for related work rather than opening a fresh one.",
         impact=0.1)
 
 
@@ -1002,12 +1023,14 @@ def check_fast_mode(data, a, plan):
     if not fast or not total:
         return None
     return Finding(
-        "fast-mode", "high", "Fast mode is on for some turns",
-        "{} of turns ran in fast mode".format(fmt_pct(fast / total * 100)),
-        "Fast mode returns tokens quicker but bills at roughly double the standard "
-        "rate, so it consumes your budget about twice as fast for the same work.",
-        "Toggle it with /fast. Worth it when you're waiting on output interactively; "
-        "wasteful when left on for background or long-running work.",
+        "fast-mode", ("high" if fast / total >= 0.05 else
+                      "medium" if fast / total >= 0.01 else "low"),
+        "Fast Mode Is On for Some Replies",
+        "{} of your replies used fast mode".format(fmt_pct(fast / total * 100)),
+        "Fast mode answers quicker but costs about twice the normal price, so the "
+        "same work uses up your budget about twice as fast.",
+        "Type /fast to turn it on or off. It's worth it when you're waiting on an "
+        "answer, and a waste for background or long-running work.",
         impact=0.5 * fast / total)
 
 
@@ -1020,15 +1043,14 @@ def check_subagents(data, a, plan):
     if share < 0.35:
         return None
     return Finding(
-        "subagents", "low", "Most of your usage is subagents",
-        "{} of spend came from subagent turns rather than your direct "
-        "conversation".format(fmt_pct(share * 100)),
-        "Subagents run in their own context and return only a summary, which keeps "
-        "your main conversation small. That's usually a win — but each one also "
-        "re-reads its own context, so spawning them for trivial work costs more "
-        "than just doing it inline.",
-        "Keep delegating genuinely parallel or search-heavy work. Skip the subagent "
-        "when the task is a couple of file reads you could do directly.")
+        "subagents", "low", "Most of Your Use Is Subagents",
+        "{} of the total came from subagents (helpers Claude starts for side tasks), "
+        "not from your own conversation".format(fmt_pct(share * 100)),
+        "Subagents work separately and send back only a summary, which keeps your main "
+        "conversation small. That usually helps. But each one also reads what it's "
+        "working on, so starting one for a tiny job costs more than doing it directly.",
+        "Keep using them for work that can run side by side, or for heavy searching. "
+        "Skip them when the job is just reading a couple of files.")
 
 
 def check_effort(data, a, plan):
@@ -1040,13 +1062,13 @@ def check_effort(data, a, plan):
     if heavy / total < 0.2:
         return None
     return Finding(
-        "effort", "medium", "You're running at high effort most of the time",
-        "{} of turns ran at xhigh or max effort".format(fmt_pct(heavy / total * 100)),
-        "Effort controls how much the model thinks before answering. Higher effort "
-        "genuinely helps on hard problems, but on routine work it spends extra "
-        "tokens for an answer you'd have got anyway.",
-        "Set a lower default and raise it per task. Many people find the step down "
-        "costs them nothing on everyday work.",
+        "effort", "medium", "You're Using High Effort Most of the Time",
+        "{} of your replies used xhigh or max effort".format(fmt_pct(heavy / total * 100)),
+        "Effort sets how much Claude thinks before it answers. More thinking really "
+        "helps on hard problems, but on everyday work it uses extra tokens for an "
+        "answer you'd have got anyway.",
+        "Set a lower effort as your default and raise it for hard tasks. Most people "
+        "find everyday work comes out just as well.",
         impact=0.08)
 
 
@@ -1054,15 +1076,16 @@ def check_burstiness(data, a, plan):
     if a["mean"] <= 0 or a["max_day"] / a["mean"] < 3:
         return None
     return Finding(
-        "burst", "low", "Your usage is bursty",
-        "peak day was {} — {} the daily average, with {} of {} days idle".format(
+        "burst", "low", "Your Use Comes in Bursts",
+        "Your busiest day cost {}, {} an average day, and you didn't use Claude Code "
+        "on {} of {} days".format(
             fmt_cost(a["max_day"]), fmt_mult(a["max_day"] / a["mean"]),
             a["idle"], len(a["daily"])),
-        "Limits refill on a rolling window, so a single heavy day can hit a ceiling "
-        "even when your average is comfortable. Spread work out and the same total "
-        "volume fits more easily.",
-        "If you hit a limit mid-task, it's usually the burst — not the month — that "
-        "caused it.")
+        "Limits refill over a rolling period, so one heavy day can hit a limit even "
+        "when your average is fine. Spreading the work out makes the same total fit "
+        "more easily.",
+        "If you hit a limit in the middle of a task, it's usually one busy day that "
+        "caused it, not the month as a whole.")
 
 
 def check_context_tax(data, a, plan):
@@ -1073,15 +1096,15 @@ def check_context_tax(data, a, plan):
         return None
     out_share = tt.get("output", 0) / total
     return Finding(
-        "context-tax", "low", "You're paying for context, not answers",
-        "{} of spend is re-reading and re-writing context; only {} is the model "
-        "actually writing".format(fmt_pct(tax * 100), fmt_pct(out_share * 100)),
-        "This is normal for coding work — the model has to see your files to help. "
-        "It's worth knowing because it means the lever is how much context you keep "
-        "in play, not how much output you ask for. Shorter answers save almost "
-        "nothing; smaller sessions save a lot.",
-        "Point the model at the specific files that matter instead of letting it "
-        "explore broadly, and clear context between unrelated tasks.")
+        "context-tax", "low", "You're Paying for Re-Reading, Not Answers",
+        "{} of the total went on Claude re-reading and saving your files and chat; "
+        "only {} was Claude writing".format(fmt_pct(tax * 100), fmt_pct(out_share * 100)),
+        "That's normal for coding work, because Claude has to see your files to help. "
+        "It's worth knowing because the way to save is to keep less in play, not to "
+        "ask for shorter answers. Shorter answers save almost nothing. Smaller sessions "
+        "save a lot.",
+        "Point Claude at the files that matter instead of letting it look around "
+        "widely, and type /clear between unrelated tasks.")
 
 
 def check_limits(data, a, plan):
@@ -1091,12 +1114,12 @@ def check_limits(data, a, plan):
         return None
     worst = max(hot, key=lambda l: l["pct"])
     return Finding(
-        "limits", "high", "You're close to a usage limit",
-        "{} is at {:.0f}% used".format(worst["label"], worst["pct"]),
-        "This is your actual limit status as Claude Code last saw it — not an "
-        "estimate. Limits refill on a rolling window rather than resetting monthly.",
-        "The fastest relief is dropping to a cheaper model for routine work; that "
-        "changes consumption immediately, while session hygiene compounds slowly.",
+        "limits", "high", "You're Close to a Usage Limit",
+        "Your {} is {:.0f}% used".format(worst["label"], worst["pct"]),
+        "This is your real limit, from the last time Claude Code checked. It isn't an "
+        "estimate. Limits refill over a rolling period, not once a month.",
+        "The quickest relief is switching to a cheaper model for everyday work. That "
+        "changes your use straight away, while shorter sessions help more slowly.",
         impact=0.2)
 
 
@@ -1136,12 +1159,12 @@ def esc(s):
 def build_facts(a, data, n_models):
     facts = [
         (fmt_cost(data["grand_cost"]),
-         "Estimated spend, {} days observed".format(len(a["daily"])), "var(--heading)"),
+         "Estimated cost over {} days".format(len(a["daily"])), "var(--heading)"),
         (fmt_tokens(data["grand_tokens"]),
-         "Tokens billed across {} model{}".format(n_models, "" if n_models == 1 else "s"),
+         "Tokens used across {} model{}".format(n_models, "" if n_models == 1 else "s"),
          "var(--heading)"),
         (fmt_cost(a["max_day"]),
-         "Peak day — {}, {} the daily mean".format(
+         "Your busiest day ({}), {} an average day".format(
              fmt_day(a["peak_date"]), fmt_mult(safe_div(a["max_day"], a["mean"], 0))),
          "var(--accent)"),
     ]
@@ -1155,15 +1178,15 @@ def build_pace_rows(a):
     n = len(a["daily"])
     late = n - a["half"]
     rows = [
-        ("Window average", fmt_cost(a["mean"]) + "/day", "var(--heading)"),
-        ("Trailing 7-day", ("\u25b2 " if a["rate7"] > a["mean"] else "\u25bc ")
-         + fmt_cost(a["rate7"]) + "/day",
+        ("An average day", fmt_cost(a["mean"]), "var(--heading)"),
+        ("A day in the last 7", ("\u25b2 " if a["rate7"] > a["mean"] else "\u25bc ")
+         + fmt_cost(a["rate7"]),
          "var(--neg)" if a["rate7"] > a["mean"] else "var(--pos)"),
-        ("If the last {} days repeat".format(late),
+        ("A month like the last {} days".format(late),
          ("\u25b2 " if safe_div(a["last_half"], late) > a["mean"] else "\u25bc ")
-         + fmt_cost0(safe_div(a["last_half"], late) * 30) + "/mo",
+         + fmt_cost0(safe_div(a["last_half"], late) * 30),
          "var(--neg)" if safe_div(a["last_half"], late) > a["mean"] else "var(--pos)"),
-        ("Idle days in window", "{} of {}".format(a["idle"], n), "var(--body)"),
+        ("Days you didn't use it", "{} of {}".format(a["idle"], n), "var(--body)"),
     ]
     return "\n".join(
         '<div class="pace-row"><div class="pace-l">{l}</div>'
@@ -1173,15 +1196,17 @@ def build_pace_rows(a):
 
 def build_kpis(a, data, context_tax, cache_pct):
     kpis = [
-        ("Estimated spend", fmt_cost(data["grand_cost"]),
-         "{} days · {}/day average".format(len(a["daily"]), fmt_cost(a["mean"])),
+        ("Estimated cost", fmt_cost(data["grand_cost"]),
+         "{} days, about {} a day".format(len(a["daily"]), fmt_cost(a["mean"])),
          "var(--accent)", True),
-        ("Monthly pace", fmt_cost0(a["pace"]), "at the trailing 7-day rate", "var(--heading)", False),
+        ("A month at this rate", fmt_cost0(a["pace"]), "based on your last 7 days",
+         "var(--heading)", False),
         ("Saved by caching", fmt_cost0(data["cache_saved"]),
-         ("{} off list — the cache is working".format(fmt_pct(cache_pct))
-          if data["cache_saved"] > 0 else "cache writes cost more than the reads saved"),
+         ("{} off, so caching is doing its job".format(fmt_pct(cache_pct))
+          if data["cache_saved"] > 0 else "saving to the cache cost more than re-reading saved"),
          "var(--pos)" if data["cache_saved"] > 0 else "var(--neg)", False),
-        ("Context tax", fmt_pct(context_tax), "of spend is re-reading context", "var(--neg)", False),
+        ("Spent on re-reading", fmt_pct(context_tax),
+         "of the total went on Claude re-reading your work", "var(--neg)", False),
     ]
     return "\n".join(
         '<div class="card kpi"><div class="kpi-l">{l}</div>'
@@ -1204,7 +1229,7 @@ def build_cadence(a):
         fill = ("var(--accent)" if is_peak else "var(--mc1)") if c > 0 else "transparent"
         border = "0" if c > 0 else "1px dashed var(--border-strong)"
         cost_lbl = fmt_cost0(c) if (c > 0 and show_cost) else ""
-        title = "{} · {}".format(d.isoformat(), fmt_cost(c) if c > 0 else "no sessions")
+        title = "{} · {}".format(d.isoformat(), fmt_cost(c) if c > 0 else "no use")
         bars.append(
             '<div class="bar" title="{t}"><div class="bar-lbl" style="color:{lc}">{cl}</div>'
             '<div class="bar-col" style="height:{h}px;background:{f};border:{b}"></div></div>'
@@ -1228,15 +1253,18 @@ def build_cadence(a):
     before = daily[max(0, a["peak_i"] - 7):a["peak_i"]]
     prior = safe_div(sum(before), len(before))
     notes = [
-        "{} of {} days had no sessions at all — the average per active day is {}.".format(
+        "You didn't use Claude Code on {} of the {} days. On the days you did, the "
+        "average was {}.".format(
             a["idle"], n, fmt_cost(safe_div(a["mean"] * n, a["active_days"]))),
-        ("Peak day {} is {} the window mean and {} the average of the 7 days before "
-         "it.".format(fmt_cost(a["max_day"]), fmt_mult(safe_div(a["max_day"], a["mean"], 0)),
-                      fmt_mult(safe_div(a["max_day"], prior, 0)))
+        ("Your busiest day cost {}. That's {} an average day, and {} the average of "
+         "the 7 days before it.".format(
+             fmt_cost(a["max_day"]), fmt_mult(safe_div(a["max_day"], a["mean"], 0)),
+             fmt_mult(safe_div(a["max_day"], prior, 0)))
          if prior > 0 else
-         "Peak day {} is {} the window mean, with no spend in the days before it.".format(
+         "Your busiest day cost {}. That's {} an average day, and you hadn't used it in "
+         "the days before.".format(
              fmt_cost(a["max_day"]), fmt_mult(safe_div(a["max_day"], a["mean"], 0)))),
-        "Trailing mean moved from {} to {} across the window.".format(
+        "Your 7-day average went from {} to {} over this period.".format(
             fmt_cost0(a["trail"][min(a["half"], n - 1)]), fmt_cost0(a["rate7"])),
     ]
     notes_html = "\n".join(
@@ -1264,8 +1292,8 @@ def build_comp_bars(data):
                         TOKEN_LABELS[k], fmt(vals.get(k, 0)), fmt_pct(share)))))
         return "".join(out)
 
-    rows = [("By token volume", fmt_tokens(tot_tok) + " tokens", segs(tt_tokens, tot_tok, fmt_tokens)),
-            ("By dollars", fmt_cost(tot_cost), segs(tt_cost, tot_cost, fmt_cost))]
+    rows = [("By number of tokens", fmt_tokens(tot_tok) + " tokens", segs(tt_tokens, tot_tok, fmt_tokens)),
+            ("By cost", fmt_cost(tot_cost), segs(tt_cost, tot_cost, fmt_cost))]
     return "\n".join(
         '<div class="comp"><div class="comp-hd"><div class="comp-t">{t}</div>'
         '<div class="comp-n">{n}</div></div><div class="comp-bar">{s}</div></div>'
@@ -1280,15 +1308,19 @@ def build_token_legend(cls="legend"):
 
 def build_anatomy(data, context_tax, cache_pct, would_be):
     resp = data["responses"] or 1
+    saved = data["cache_saved"]
     cards = [
-        (fmt_cost0(data["cache_saved"]), "Avoided by caching", "var(--pos)",
-         "Without the cache these turns list at {}. Caching cut {} off the bill.".format(
-             fmt_cost0(would_be), fmt_pct(cache_pct))),
-        (fmt_pct(context_tax), "Context tax", "var(--accent)",
-         "Share of spend that is re-reading and re-writing context rather than "
-         "generating anything new."),
-        ("${:,.3f}".format(safe_div(data["grand_cost"], resp)), "Per model response", "var(--heading)",
-         "{:,} responses · {} tokens in, {} output tokens out, per response.".format(
+        (fmt_cost0(saved), "Saved by caching", "var(--pos)" if saved > 0 else "var(--neg)",
+         ("Without caching, this would have cost {}. Caching cut {} off.".format(
+             fmt_cost0(would_be), fmt_pct(cache_pct)) if saved > 0 else
+          "Saving to the cache cost more than re-reading from it saved. Longer "
+          "sessions usually fix this.")),
+        (fmt_pct(context_tax), "Spent on re-reading", "var(--accent)",
+         "The share of the total that went on Claude re-reading and saving your files "
+         "and chat, rather than writing anything new."),
+        ("${:,.3f}".format(safe_div(data["grand_cost"], resp)), "Per reply", "var(--heading)",
+         "Across {:,} replies, each one used about {} tokens, and Claude wrote about {} "
+         "of them.".format(
              data["responses"], fmt_tokens(safe_div(data["grand_tokens"], resp)),
              fmt_tokens(safe_div(data["tt_tokens"].get("output", 0), resp)))),
     ]
@@ -1325,17 +1357,17 @@ def build_model_rows(data, order, mcolor):
     # Insight: most vs least expensive per 1K of finished output, ignoring
     # models too small to be a fair baseline.
     material = [m for m in order if totals[m]["output"] >= 1e6]
-    insight = ("Every dollar here is list price applied to local token counts; "
-               "the cache read column is what keeps it from being much larger.")
+    insight = ("Every figure here is a published price applied to the tokens in your "
+               "logs. Re-reading from the cache is what keeps them from being much higher.")
     if len(material) >= 2:
         worst = max(material, key=lambda m: effs[m])
         rest = [m for m in material if m != worst]
         best = min(rest, key=lambda m: effs[m])
         if effs[best] > 0:
             insight = (
-                "{} costs {} more than {} per thousand tokens of finished output "
-                "(${:,.2f} vs ${:,.2f}). Cheap per-token rates do not survive a long "
-                "context window — the model that re-reads the most pays the most.".format(
+                "{} cost {} as much as {} for every 1,000 tokens it wrote "
+                "(${:,.2f} vs ${:,.2f}). A low price per token doesn't help much when "
+                "a model re-reads a lot: the one that re-reads the most costs the most.".format(
                     display_name(worst), fmt_mult(effs[worst] / effs[best]),
                     display_name(best), effs[worst], effs[best]))
     return "\n".join(rows), insight
@@ -1413,13 +1445,13 @@ def build_groups(data, a, mcolor):
             kids.append(
                 '<details class="kid"><summary class="kid-hd">'
                 '<div class="kid-n">{chev}<span class="kid-t">{n}</span></div>'
-                '<div class="kid-k">{tok} tok</div><div class="kid-c">{cost}</div></summary>'
+                '<div class="kid-k">{tok} tokens</div><div class="kid-c">{cost}</div></summary>'
                 '<div class="kid-body">{lines}{legend}</div></details>'.format(
                     chev=CHEVRON, n=esc(p["child"]), tok=fmt_tokens(p["total_tokens"]),
                     cost=fmt_cost(p["cost"]), lines="".join(lines),
                     legend=build_token_legend("legend sub")))
 
-        meta = "{} path{} · {} session{}".format(
+        meta = "{} folder{} · {} session{}".format(
             len(g["children"]), "" if len(g["children"]) == 1 else "s",
             g["sessions"], "" if g["sessions"] == 1 else "s")
         out.append(
@@ -1429,13 +1461,13 @@ def build_groups(data, a, mcolor):
             '<div class="grp-tt"><div class="grp-t">{name}</div><div class="grp-m">{meta}</div></div></div>'
             '<div class="spark" title="{sptitle}">{spark}</div>'
             '<div class="grp-d"><div class="grp-dv" style="color:{dc}">{delta}</div>'
-            '<div class="grp-dl">wk / wk</div></div>'
-            '<div class="grp-k">{tok} tok</div>'
+            '<div class="grp-dl">vs last week</div></div>'
+            '<div class="grp-k">{tok} tokens</div>'
             '<div class="grp-c"><div class="grp-cv">{cost}</div>'
-            '<div class="grp-cp">{pct} of spend</div></div></summary>'
+            '<div class="grp-cp">{pct} of total</div></div></summary>'
             '<div class="grp-comp">{comp}</div><div class="grp-body">{kids}</div></details>'.format(
                 chev=CHEVRON, gc=gcolor, name=esc(name), meta=esc(meta),
-                sptitle=esc("Cost across {} equal slices of the window".format(len(buckets))),
+                sptitle=esc("Cost over the period, in {} equal parts".format(len(buckets))),
                 spark=spark, dc=dcolor, delta=esc(delta),
                 tok=fmt_tokens(g["tokens"]), cost=fmt_cost(g["cost"]),
                 pct=fmt_pct(safe_div(g["cost"], grand) * 100), comp=comp, kids="".join(kids)))
@@ -1462,7 +1494,7 @@ def build_heat(data):
             cells.append('<div class="cell" style="background:{c}" title="{t}"></div>'.format(
                 c=heat_color(lvl),
                 t=esc("{} {:02d}:00 · {}".format(
-                    WEEKDAYS[wd], hr, fmt_cost(c) if c > 0 else "idle"))))
+                    WEEKDAYS[wd], hr, fmt_cost(c) if c > 0 else "no use"))))
         rows.append('<div class="heat-row"><div class="heat-wd">{}</div>'
                     '<div class="heat-cells">{}</div></div>'.format(
                         WEEKDAYS[wd].upper(), "".join(cells)))
@@ -1471,7 +1503,7 @@ def build_heat(data):
     ticks = "".join('<div class="ht">{}</div>'.format(h if h % 3 == 0 else "")
                     for h in range(24))
     busiest = max(heat, key=lambda k: heat[k]) if heat else None
-    note = ("Busiest hour: {} {:02d}:00 at {}.".format(
+    note = ("Your busiest hour was {} {:02d}:00, at {}.".format(
         WEEKDAYS[busiest[0]], busiest[1], fmt_cost(heat[busiest])) if busiest else "")
     return "\n".join(rows), scale, ticks, note
 
@@ -1497,7 +1529,7 @@ def build_drift(data, order, mcolor, last_day):
             share = c / total * 100
             segs.append('<div style="width:{w:.2f}%;background:{c}" title="{t}"></div>'.format(
                 w=share, c=mcolor.get(m, "var(--accent)"),
-                t=esc("{} · {} of week · {}".format(
+                t=esc("{} · {} of the week · {}".format(
                     display_name(m), fmt_pct(share), fmt_cost(c)))))
         rows.append(
             '<div class="drift"><div class="drift-hd"><span>{l}</span><span>{t}</span></div>'
@@ -1510,7 +1542,7 @@ def build_drift(data, order, mcolor, last_day):
 
 
 SEV = {"high": ("b-neg", "Act on this"), "medium": ("b-warn", "Worth changing"),
-       "low": ("b-neutral", "Good to know"), "good": ("b-pos", "Healthy")}
+       "low": ("b-neutral", "Good to know"), "good": ("b-pos", "Going well")}
 
 
 def fmt_when(dt):
@@ -1531,11 +1563,11 @@ def build_window_cells(data):
             continue        # fewer than 7 days were read: the figure would be too low
         cells.append(
             '<div class="lim"><div class="lim-l">Last {l}</div>'
-            '<div class="lim-v">{c}</div><div class="lim-s">ending now</div></div>'
+            '<div class="lim-v">{c}</div><div class="lim-s">up to now</div></div>'
             .format(l=label, c=fmt_cost(v["current"])))
         if v["peak_start"] is not None:
             cells.append(
-                '<div class="lim"><div class="lim-l">Heaviest {l}</div>'
+                '<div class="lim"><div class="lim-l">Busiest {l}</div>'
                 '<div class="lim-v">{c}</div><div class="lim-s">from {t}</div></div>'
                 .format(l=label, c=fmt_cost(v["peak"]), t=esc(fmt_when(v["peak_start"]))))
     return "".join(cells)
@@ -1549,18 +1581,20 @@ def build_plan_banner(plan, data):
     5-hour and 7-day windows measured from the logs.
     """
     if plan["kind"] == "subscription":
-        lede = ("You're on a <b>Claude subscription</b>. Your plan limits decide when "
-                "work stops, so they come first. The dollar figures on this page are "
-                "<b>not a bill</b>: they show what the same work would cost at API "
-                "prices, which tracks how fast you use your limits.")
+        lede = ("You're on a <b>Claude subscription</b>, so you don't pay per token. "
+                "What matters is your plan's usage limits, so we show those first. The "
+                "dollar figures on this page <b>aren't a bill</b>. They show what the "
+                "same work would cost at API prices, which is a good guide to how fast "
+                "you're using your limits.")
     elif plan["kind"] == "api":
-        lede = ("You're on <b>API billing</b>, so these figures approximate real "
-                "charges — list prices applied to local token counts. Your invoice "
-                "is the authority; discounts and negotiated rates aren't reflected here.")
+        lede = ("You pay through the <b>API</b>, so these figures are close to your real "
+                "charges: published prices applied to the tokens in your logs. Your "
+                "invoice is the final word, and it may include discounts or special "
+                "rates we can't see.")
     else:
-        lede = ("We couldn't tell how this account is billed, so treat the dollars as "
-                "a <b>relative measure</b> — good for comparing projects and models "
-                "against each other, not for predicting a bill.")
+        lede = ("We couldn't tell how you pay for Claude, so use the dollar figures to "
+                "<b>compare</b> projects and models with each other, not to predict a "
+                "bill.")
 
     limits = ""
     if plan["limits"]:
@@ -1576,23 +1610,23 @@ def build_plan_banner(plan, data):
                 '<div style="width:{p:.0f}%;background:{c}"></div></div>'
                 '</div>'.format(l=esc(l["label"]), c=col, p=pct, b=band))
         age = plan["limits_age_h"]
-        stamp = ("as of {:.0f}h ago".format(age) if age and age >= 1
-                 else "just now" if age is not None else "cached")
-        limits = ('<div class="limits"><div class="limits-hd">Plan limit use '
-                  '<span>({})</span></div><div class="limits-row">{}</div></div>'
+        stamp = ("checked {:.0f} hours ago".format(age) if age and age >= 1
+                 else "checked just now" if age is not None else "saved by Claude Code")
+        limits = ('<div class="limits"><div class="limits-hd">How Much of Your Limits '
+                  'You\'ve Used <span>({})</span></div><div class="limits-row">{}</div></div>'
                   .format(esc(stamp), "".join(cells)))
     if plan["kind"] == "subscription":
         note = ("" if plan["limits"] else
-                '<p class="lim-note">Claude Code doesn&rsquo;t store your limit percentages '
-                'on this computer, so this measures the same windows from your logs. '
-                'The <code class="mono">/usage</code> command in Claude Code shows the real '
+                '<p class="lim-note">Claude Code doesn&rsquo;t save your limit percentages '
+                'on this computer, so we worked out the same periods from your logs. '
+                'Type <code class="mono">/usage</code> in Claude Code to see your real '
                 'percentages.</p>')
         if data.get("days", 30) < 7:
-            note += ('<p class="lim-note">The 7-day windows need at least 7 days of logs. '
+            note += ('<p class="lim-note">The 7-day figures need at least 7 days of logs. '
                      'Run the report with <code class="mono">--days 7</code> or more to '
                      'see them.</p>')
-        limits += ('<div class="limits"><div class="limits-hd">Usage in your limit windows '
-                   '<span>(API-equivalent)</span></div><div class="limits-row">{}</div>{}</div>'
+        limits += ('<div class="limits"><div class="limits-hd">Your Use in Each Limit Period '
+                   '<span>(at API prices)</span></div><div class="limits-row">{}</div>{}</div>'
                    .format(build_window_cells(data), note))
     return ('<div class="card plan"><span class="badge b-brand">{}</span>'
             '<div class="plan-body"><p>{}</p>{}</div></div>'
@@ -1601,8 +1635,8 @@ def build_plan_banner(plan, data):
 
 def build_findings(issues, healthy):
     if not issues and not healthy:
-        return ('<p class="desc">Not enough activity in this window to review. '
-                'Try a longer window with <code class="mono">--days 30</code>.</p>')
+        return ('<p class="desc">There isn&rsquo;t enough use in this period to review. '
+                'Try a longer period with <code class="mono">--days 30</code>.</p>')
     out = []
     for i, f in enumerate(issues, 1):
         col, lbl = SEV[f.severity]
@@ -1625,30 +1659,40 @@ def build_findings(issues, healthy):
             '<div class="ok"><span class="mk" aria-hidden="true">&#10003;</span>'
             '<span><b>{}</b> &mdash; {}</span></div>'.format(esc(f.title), esc(f.stat))
             for f in healthy)
-        out.append('<div class="oks"><div class="oks-hd">Already in good shape</div>'
+        out.append('<div class="oks"><div class="oks-hd">Already Going Well</div>'
                    + rows + '</div>')
     return "\n".join(out)
 
 
 PRIMER = [
-    ("What is a token?",
-     "Roughly three quarters of a word. Everything you send and everything the model "
-     "writes is counted in tokens, and that count is what you're charged for — or, on "
-     "a subscription, what counts against your limits."),
-    ("Why is most of my usage &ldquo;cache read&rdquo;?",
-     "The model has no memory between turns, so your whole conversation is re-sent "
-     "every single time it answers. Repeated content is cached and re-read at a "
-     "small fraction of the normal price (a tenth to a fortieth, depending on the model) — cheap per token, but you pay it on every turn, which "
-     "is why it dominates the totals."),
-    ("Why is output such a small share?",
-     "You're mostly paying for the model to <em>read</em> — your files, your history, "
-     "your tool results — not to write. That means asking for shorter answers saves "
-     "almost nothing. Keeping less context in play saves a lot."),
-    ("What actually reduces my usage?",
-     "Three things, in order of effect: use a cheaper model when the task doesn't need "
-     "a stronger one, keep sessions short and focused, and point the model at specific "
-     "files rather than letting it explore. The review above tells you which of these "
-     "is your bottleneck."),
+    ("What&rsquo;s a token?",
+     "A token is a small piece of text, about three quarters of a word. Everything you "
+     "send and everything Claude writes is counted in tokens. That count is what you pay "
+     "for, or, on a subscription, what counts toward your limits."),
+    ("What does &ldquo;re-read from the cache&rdquo; mean?",
+     "Claude doesn&rsquo;t remember anything between replies, so your whole conversation "
+     "is sent again every time it answers. The parts it has already seen are kept in a "
+     "cache (a saved copy) and re-read for a small part of the normal price: between a "
+     "tenth and a fortieth, depending on the model. That&rsquo;s cheap for each token, "
+     "but it happens on every reply, so it ends up being most of the total."),
+    ("Why is Claude&rsquo;s writing such a small share?",
+     "You&rsquo;re mostly paying for Claude to <em>read</em>: your files, your chat so "
+     "far and the results of its tools. You&rsquo;re paying much less for it to write. "
+     "So asking for shorter answers saves almost nothing, while keeping less in play "
+     "saves a lot."),
+    ("What&rsquo;s a subagent?",
+     "A helper Claude starts to do a side task, like searching through your code. It "
+     "works separately and sends back only a summary, so your main conversation stays "
+     "small."),
+    ("What does &ldquo;at API prices&rdquo; mean on a subscription?",
+     "It&rsquo;s what the same work would cost if you paid per token through the API. "
+     "You don&rsquo;t pay that on a subscription, but it&rsquo;s a good guide to how fast "
+     "you&rsquo;re using your limits."),
+    ("What actually lowers my use?",
+     "Three things, starting with the one that helps most: use a cheaper model when the "
+     "task doesn&rsquo;t need a stronger one, keep sessions short and focused, and point "
+     "Claude at specific files instead of letting it look around. The review above shows "
+     "which of these matters most for you."),
 ]
 
 
@@ -1718,8 +1762,8 @@ TEMPLATE = r"""<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="description" content="Estimated Claude Code token usage and spend — by day, model, and project — computed locally from your session logs. A zero-dependency dashboard by MountainLabs.ai.">
-<title>Claude Code — Token &amp; Cost Report</title>
+<meta name="description" content="Your Claude Code use and its cost, by day, model and project, worked out on your own computer from your Claude Code logs. Made by MountainLabs.ai.">
+<title>Claude Code Usage Report</title>
 <style>
 :root{__LIGHT__
   --font:Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;
@@ -1998,6 +2042,8 @@ footer{margin-top:64px;padding-top:32px;border-top:1px solid var(--border)}
 .fcols>*,.headline>*,.rhythm>*,.kpis>*,.anats>*,.facts>*{min-width:0}
 .fhd{font-size:16px;font-weight:500;color:var(--heading);margin-bottom:16px}
 .rate-tbl thead th,.rate-tbl tbody td,.rate-tbl tbody th{padding:12px 16px}
+.rate-tbl thead th{white-space:normal;vertical-align:bottom;line-height:1.3}
+.rate-tbl tbody th{white-space:nowrap}
 .dflt{color:var(--body);font-weight:400}
 .fnote{margin-top:16px;font-size:14px;line-height:1.6;max-width:72ch;text-wrap:pretty}
 .fmeth{display:grid;gap:8px}
@@ -2047,9 +2093,9 @@ footer{margin-top:64px;padding-top:32px;border-top:1px solid var(--border)}
 
   <header class="top">
     <div>
-      <div class="eyebrow">MountainLabs.ai &middot; Claude Code telemetry</div>
-      <h1>Token &amp; Cost Report</h1>
-      <p class="lede">Estimated spend reconstructed from the Claude Code session transcripts on this machine. Nothing left your computer to build this page.</p>
+      <div class="eyebrow">MountainLabs.ai &middot; Claude Code</div>
+      <h1>Your Claude Code Usage</h1>
+      <p class="lede">We worked this out from the Claude Code logs saved on this computer. Nothing left your computer to make this page.</p>
     </div>
     <div class="hright">
       <div class="themebar" role="radiogroup" aria-label="Colour theme">
@@ -2062,7 +2108,7 @@ footer{margin-top:64px;padding-top:32px;border-top:1px solid var(--border)}
       </div>
       <div class="rangebox">
         <div class="r">__RANGE__</div>
-        <div class="s">__SPANDAYS__ calendar days &middot; __ACTIVEDAYS__ with activity &middot; __RESPONSES__ responses</div>
+        <div class="s">__SPANDAYS__ days &middot; __ACTIVEDAYS__ with use &middot; __RESPONSES__ replies from Claude</div>
       </div>
     </div>
   </header>
@@ -2070,13 +2116,13 @@ footer{margin-top:64px;padding-top:32px;border-top:1px solid var(--border)}
   <main>
   <div class="alert alert-warn" role="note">
     <span class="tag">Estimate</span>
-    <span>List-price math applied to local token counts &mdash; <b>not your Anthropic invoice</b>. Each reply is priced at its model&rsquo;s published rates, with 5-minute and 1-hour cache writes priced separately. Deduplicated by message ID. Official figures live at console.anthropic.com.</span>
+    <span>These figures are estimates, <b>not your Anthropic bill</b>. We priced each reply from Claude at the published prices for its model, and counted each reply once. Your real bill is at console.anthropic.com.</span>
   </div>
 
   __PLAN__
 
   <section aria-labelledby="s1">
-    <div class="eyebrow">01 &middot; The headline</div>
+    <div class="eyebrow">01 &middot; The Big Picture</div>
     <div class="headline" style="margin-top:16px">
       <div class="verdict">
         <h2 id="s1">__VERDICT_TITLE__</h2>
@@ -2084,9 +2130,9 @@ footer{margin-top:64px;padding-top:32px;border-top:1px solid var(--border)}
         <div class="facts">__FACTS__</div>
       </div>
       <div class="card">
-        <h3 class="pace-lbl">Pace</h3>
-        <div class="pace-big"><div class="v">__PACE__</div><div class="u">per 30 days</div></div>
-        <p class="pace-sub">Extrapolated from the trailing 7-day average of <b>__RATE7__</b>/day.</p>
+        <h3 class="pace-lbl">Where You&rsquo;re Heading</h3>
+        <div class="pace-big"><div class="v">__PACE__</div><div class="u">for 30 days</div></div>
+        <p class="pace-sub">If every day costs what your last 7 days did: <b>__RATE7__</b> a day.</p>
         <div class="pace-rule"></div>
         __PACEROWS__
       </div>
@@ -2097,19 +2143,19 @@ footer{margin-top:64px;padding-top:32px;border-top:1px solid var(--border)}
   <section aria-labelledby="s2">
     <div class="sec-head wide">
       <div>
-        <div class="eyebrow">02 &middot; Cadence</div>
-        <h2 id="s2">Where the days went</h2>
-        <p class="desc">Every calendar day in the window, including the quiet ones. The line is a trailing 7-day mean.</p>
+        <div class="eyebrow">02 &middot; Day by Day</div>
+        <h2 id="s2">How Your Use Changed Day by Day</h2>
+        <p class="desc">Every day in this period, quiet days included. The line shows the average of the 7 days up to each day.</p>
       </div>
       <div class="chart-legend" aria-hidden="true">
-        <span class="k"><span class="sw" style="background:var(--mc1)"></span>Daily</span>
-        <span class="k"><span class="sw" style="background:var(--accent)"></span>Peak day</span>
-        <span class="k"><span class="sw" style="height:3px;border-radius:0;background:var(--accent)"></span>7-day mean</span>
-        <span class="k"><span class="sw" style="height:0;border-radius:0;border-top:2px dashed var(--body)"></span>Window mean</span>
+        <span class="k"><span class="sw" style="background:var(--mc1)"></span>Each day</span>
+        <span class="k"><span class="sw" style="background:var(--accent)"></span>Busiest day</span>
+        <span class="k"><span class="sw" style="height:3px;border-radius:0;background:var(--accent)"></span>7-day average</span>
+        <span class="k"><span class="sw" style="height:0;border-radius:0;border-top:2px dashed var(--body)"></span>Average for the period</span>
       </div>
     </div>
     <div class="card">
-      <div class="plot" role="img" aria-label="Daily spend bar chart. The notes below the chart summarise it.">
+      <div class="plot" role="img" aria-label="Bar chart of the cost of each day. The notes below the chart sum it up.">
         <div class="yaxis" aria-hidden="true">__YTICKS__</div>
         <div class="plotarea" aria-hidden="true">
           <div class="chart">
@@ -2128,9 +2174,9 @@ footer{margin-top:64px;padding-top:32px;border-top:1px solid var(--border)}
 
   <section aria-labelledby="s3">
     <div class="sec-head">
-      <div class="eyebrow">03 &middot; Anatomy of the bill</div>
-      <h2 id="s3">You are not paying for output. You are paying for context.</h2>
-      <p class="desc">The same four token types, weighted two ways: by volume, then by dollars. The gap between the bars is the story.</p>
+      <div class="eyebrow">03 &middot; What You&rsquo;re Paying For</div>
+      <h2 id="s3">You&rsquo;re Mostly Paying for Claude to Re-Read, Not to Write</h2>
+      <p class="desc">The same four kinds of tokens, shown two ways: by how many there were, then by what they cost. The difference between the two bars is the point.</p>
     </div>
     <div class="card">
       __COMPBARS__
@@ -2141,16 +2187,16 @@ footer{margin-top:64px;padding-top:32px;border-top:1px solid var(--border)}
 
   <section aria-labelledby="s4">
     <div class="sec-head">
-      <div class="eyebrow">04 &middot; Model economics</div>
-      <h2 id="s4">What each model actually costs you</h2>
-      <p class="desc">Share of spend, then the number list prices hide: all-in dollars per thousand tokens of real output, context overhead included.</p>
+      <div class="eyebrow">04 &middot; Cost by Model</div>
+      <h2 id="s4">What Each Model Really Costs You</h2>
+      <p class="desc">Each model&rsquo;s share of the total, then what you paid for every 1,000 tokens it wrote, with all the re-reading included. Price lists don&rsquo;t show you this number.</p>
     </div>
     <div class="tbl-wrap">
       <table>
         <caption class="vh">Cost by model</caption>
-        <thead><tr><th scope="col">Model</th><th scope="col">Share of spend</th>
-          <th scope="col" class="num">Spend</th><th scope="col" class="num">Output tokens</th>
-          <th scope="col" class="num">$ per 1K output</th></tr></thead>
+        <thead><tr><th scope="col">Model</th><th scope="col">Share of the total</th>
+          <th scope="col" class="num">Cost</th><th scope="col" class="num">Tokens written</th>
+          <th scope="col" class="num">Cost per 1,000 written</th></tr></thead>
         <tbody>__MODELROWS__</tbody>
       </table>
     </div>
@@ -2160,33 +2206,33 @@ footer{margin-top:64px;padding-top:32px;border-top:1px solid var(--border)}
   <section aria-labelledby="s5">
     <div class="sec-head">
       <div class="eyebrow">05 &middot; Projects</div>
-      <h2 id="s5">Spend by workstream</h2>
-      <p class="desc">Folded into the folder tree they came from, so the number you can defend to a client sits at the top level. Open a row for its session paths; open a path for its token split.</p>
+      <h2 id="s5">Cost by Project</h2>
+      <p class="desc">Projects are grouped by the folder they live in, so each top folder shows its full total. Open a row to see its folders, and open a folder to see how its tokens split.</p>
     </div>
     <div class="groups">__GROUPS__</div>
   </section>
 
   <section aria-labelledby="s6">
     <div class="sec-head">
-      <div class="eyebrow">06 &middot; Rhythm &amp; drift</div>
-      <h2 id="s6">When you burn, and what you burn it on</h2>
-      <p class="desc">The same spend bucketed two more ways: by local hour of the week, and by calendar week per model.</p>
+      <div class="eyebrow">06 &middot; When and Which Model</div>
+      <h2 id="s6">When You Use Claude, and Which Model You Use</h2>
+      <p class="desc">The same costs grouped two more ways: by the hour of the week, in your local time, and by which model you used each week.</p>
     </div>
     <div class="rhythm">
       <div class="card">
         <div class="card-hd">
-          <h3>Hour of day &times; weekday</h3>
+          <h3>By Hour and Day</h3>
           <div class="hscale" aria-hidden="true"><span>Low</span>__HEATSCALE__<span>High</span></div>
         </div>
-        <div class="heat" role="img" aria-label="Heatmap of spend by weekday and hour. __HEATNOTE__">
+        <div class="heat" role="img" aria-label="Grid of cost by day of the week and hour. __HEATNOTE__">
           __HEAT__
           <div class="hticks" aria-hidden="true">__HOURTICKS__</div>
         </div>
         <p class="heat-note">__HEATNOTE__</p>
       </div>
       <div class="card">
-        <h3>Model mix drift</h3>
-        <p class="card-p">Share of weekly spend. Watch the expensive tiers creep upward.</p>
+        <h3>Which Model, Week by Week</h3>
+        <p class="card-p">Each model&rsquo;s share of the week&rsquo;s cost. Watch for the pricier models taking a bigger share.</p>
         __DRIFT__
         <div class="dlegend">__DRIFT_LEGEND__</div>
       </div>
@@ -2195,14 +2241,14 @@ footer{margin-top:64px;padding-top:32px;border-top:1px solid var(--border)}
 
   <section aria-labelledby="s7">
     <div class="sec-head">
-      <div class="eyebrow">07 &middot; Review</div>
-      <h2 id="s7">What to change, and why</h2>
-      <p class="desc">Generated from the numbers above, not a checklist &mdash; each item below fired because something in <em>your</em> usage triggered it, and carries the evidence that set it off. Ordered by how much it would move.</p>
+      <div class="eyebrow">07 &middot; What to Change</div>
+      <h2 id="s7">What to Change, and Why</h2>
+      <p class="desc">We made these from your own numbers. Each one is here because something in <em>your</em> use set it off, and each shows the numbers behind it. The ones that would make the biggest difference come first.</p>
     </div>
     <div class="finds">__FINDINGS__</div>
 
     <div class="primer">
-      <h3>Plain-language primer</h3>
+      <h3>Quick Answers</h3>
       <div class="faqs">__PRIMER__</div>
     </div>
   </section>
@@ -2211,21 +2257,21 @@ footer{margin-top:64px;padding-top:32px;border-top:1px solid var(--border)}
   <footer>
     <div class="fcols">
       <div>
-        <h2 class="fhd">Rates applied ($ per 1M tokens)</h2>
+        <h2 class="fhd">Prices We Used ($ per Million Tokens)</h2>
         <div class="tbl-wrap">
           <table class="rate-tbl">
-            <thead><tr><th scope="col">Model</th><th scope="col" class="num">Input</th>
-              <th scope="col" class="num">Cache write 5&nbsp;min</th><th scope="col" class="num">Cache write 1&nbsp;h</th>
-              <th scope="col" class="num">Cache read</th><th scope="col" class="num">Output</th></tr></thead>
+            <thead><tr><th scope="col">Model</th><th scope="col" class="num">New input</th>
+              <th scope="col" class="num">Saved for 5&nbsp;min</th><th scope="col" class="num">Saved for 1&nbsp;hour</th>
+              <th scope="col" class="num">Re-read</th><th scope="col" class="num">Written</th></tr></thead>
             <tbody>__RATES__</tbody>
           </table>
         </div>
-        <p class="fnote">Cache writes bill at 1.25&times; the input price (5-minute) or 2&times; (1-hour). Cache reads cost 0.025&times;&ndash;0.1&times; the input price, depending on the model. Fast mode, US-only processing and long Haiku&nbsp;5.5 prompts use their own published prices. Web search is billed at $10 per 1,000 searches. Unknown model IDs are priced as Opus&nbsp;5.5 and marked &ldquo;default&rdquo;.</p>
+        <p class="fnote">Saving to the cache costs 1.25&times; the input price for 5 minutes, or 2&times; for 1 hour. Re-reading from the cache costs between 0.025&times; and 0.1&times; the input price, depending on the model. Fast mode, US-only processing and long Haiku&nbsp;5.5 prompts have their own published prices. Web search costs $10 per 1,000 searches. A model we don&rsquo;t have prices for is priced as Opus&nbsp;5.5 and marked &ldquo;default&rdquo;.</p>
       </div>
       <div>
-        <h2 class="fhd">How this was counted</h2>
+        <h2 class="fhd">How We Counted</h2>
         <div class="fmeth">__METHOD__</div>
-        <p class="fnote">Everything on this page is computed from the token counts already present in <code>~/.claude/projects</code>. Generated by claude-usage-report &middot; <a href="https://mountainlabs.ai">MountainLabs.ai</a></p>
+        <p class="fnote">Everything on this page comes from the token counts already in <code>~/.claude/projects</code>. Made by claude-usage-report &middot; <a href="https://mountainlabs.ai">MountainLabs.ai</a></p>
       </div>
     </div>
   </footer>
@@ -2261,15 +2307,17 @@ def build_html(data, days):
 
     method = "\n".join(
         '<div><span class="mk" aria-hidden="true">&#9656;</span><span>{}</span></div>'.format(esc(t)) for t in [
-            "{:,} model responses across {:,} session transcripts, de-duplicated by message ID.".format(
+            "{:,} replies from Claude across {:,} session logs. Each reply is counted once, "
+            "even if it shows up more than once in a log.".format(
                 data["responses"], data["sessions"]),
-            "Timestamps converted to local time before day, weekday and hour bucketing.",
-            "Projects resolved back to their real folder paths and grouped by workstream.",
-            "Window requested: trailing {} days; charted from the first day with activity.".format(days),
-            "{:,} web searches, billed at $10 per 1,000: {}.".format(
+            "Days and hours are in your local time.",
+            "Projects are matched back to their real folders and grouped by the folder they share.",
+            "We looked back {} days. The chart starts on the first day you used Claude Code "
+            "and ends today.".format(days),
+            "{:,} web searches at $10 per 1,000: {}.".format(
                 data["web_searches"], fmt_cost(data["web_search_cost"])),
-            "Billing type and limit percentages read from local Claude Code config. "
-            "No email, account ID or machine ID is read or included in this file.",
+            "We read your billing type and limit percentages from Claude Code's settings file. "
+            "We don't read or include your email, account ID or computer ID.",
         ])
 
     reps = {
@@ -2316,37 +2364,37 @@ def build_html(data, days):
         out = out.replace(k, v)
     if plan["kind"] == "subscription":
         # On a subscription the dollars are not a bill; name them for what they are.
-        out = out.replace("Estimated spend", "API-equivalent spend")
+        out = out.replace("Estimated cost", "Cost at API prices")
     return out
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Generate a local Claude Code token & cost dashboard.")
-    ap.add_argument("--days", type=int, default=30, help="trailing window in days (default 30)")
+    ap = argparse.ArgumentParser(description="Make a usage and cost report from your Claude Code logs.")
+    ap.add_argument("--days", type=int, default=30, help="how many days back to look (default 30)")
     ap.add_argument("--claude-dir", default=os.path.join(str(Path.home()), ".claude", "projects"),
-                    help="path to Claude Code's projects log directory")
-    ap.add_argument("--out", default="claude-usage-report.html", help="output HTML path")
+                    help="the folder where Claude Code keeps its logs")
+    ap.add_argument("--out", default="claude-usage-report.html", help="where to save the report")
     ap.add_argument("--no-open", action="store_true", help="don't open the report in a browser")
     args = ap.parse_args()
 
     claude_dir = os.path.expanduser(args.claude_dir)
     if not os.path.isdir(claude_dir):
-        sys.exit("No Claude Code logs found at {}\n"
-                 "If Claude Code stores data elsewhere, pass --claude-dir.".format(claude_dir))
+        sys.exit("We couldn't find any Claude Code logs at {}\n"
+                 "If Claude Code keeps them somewhere else, add --claude-dir.".format(claude_dir))
 
-    print("Scanning {} (last {} days)...".format(claude_dir, args.days))
+    print("Reading Claude Code logs in {} (last {} days)...".format(claude_dir, args.days))
     data = collect(claude_dir, args.days)
     if data is None or not data["projects"]:
-        sys.exit("No usage found in the last {} days.".format(args.days))
+        sys.exit("We didn't find any use in the last {} days.".format(args.days))
 
     out_path = os.path.abspath(os.path.expanduser(args.out))
     html = build_html(data, args.days)
     with open(out_path, "w", encoding="utf-8") as fh:
         fh.write(html)
 
-    print("  {:,} model responses · {} tokens · est. {}".format(
+    print("  {:,} replies · {} tokens · about {}".format(
         data["responses"], fmt_tokens(data["grand_tokens"]), fmt_cost(data["grand_cost"])))
-    print("Report written to {}".format(out_path))
+    print("Report saved to {}".format(out_path))
     if not args.no_open:
         webbrowser.open("file://" + out_path)
 

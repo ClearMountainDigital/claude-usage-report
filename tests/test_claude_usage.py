@@ -183,10 +183,10 @@ class Page(unittest.TestCase):
         # no str.format field left unfilled in the markup
         self.assertIsNone(re.search(r"\{[a-z_][a-z_0-9:.]*\}", body))
         self.assertNotIn("<script", self.html.lower())
-        self.assertIn("API-equivalent spend", self.html)
+        self.assertIn("Cost at API prices", self.html)
 
     def test_subscription_leads_with_limit_windows(self):
-        self.assertIn("Usage in your limit windows", self.html)
+        self.assertIn("Your Use in Each Limit Period", self.html)
         self.assertIn("/usage", self.html)
 
 
@@ -211,12 +211,12 @@ class Analysis(unittest.TestCase):
         a = cu.analyse(by_day_data([10.0] * 3))
         self.assertAlmostEqual(a["ratio"], 1.0)
         title, _ = cu.verdict(a, {})
-        self.assertIn("steady", title)
+        self.assertIn("About the Same", title)
 
     def test_single_day(self):
         a = cu.analyse(by_day_data([7.0]))
         title, body = cu.verdict(a, {})
-        self.assertIn("One day", title)
+        self.assertIn("One Day", title)
         self.assertNotIn("first 0 days", body)
 
     def test_peak_compared_with_the_week_before_it(self):
@@ -282,11 +282,11 @@ class Plan(unittest.TestCase):
         fresh = self.detect({"cachedUsageUtilization": {"fetchedAtMs": now_ms, "utilization": {
             "five_hour": {"utilization": 92, "resets_at": past},
             "seven_day": {"utilization": 40, "resets_at": future}}}})
-        self.assertEqual([l["label"] for l in fresh["limits"]], ["7-day window"])
+        self.assertEqual([l["label"] for l in fresh["limits"]], ["7-day limit"])
         old = self.detect({"cachedUsageUtilization": {
             "fetchedAtMs": now_ms - 3 * 86400 * 1000, "utilization": {
                 "five_hour": {"utilization": 92}, "seven_day": {"utilization": 40}}}})
-        self.assertEqual([l["label"] for l in old["limits"]], ["7-day window"])
+        self.assertEqual([l["label"] for l in old["limits"]], ["7-day limit"])
 
 
 class SecondReview(unittest.TestCase):
@@ -329,6 +329,42 @@ class SecondReview(unittest.TestCase):
         self.assertNotIn("7 days", cu.build_window_cells(data))
         data["days"] = 30
         self.assertIn("7 days", cu.build_window_cells(data))
+
+
+class ThirdReview(unittest.TestCase):
+    def test_home_folder_name_hidden_when_base_is_above_it(self):
+        home = str(cu.Path.home())
+        base = os.path.dirname(home)            # e.g. /Users
+        path = os.path.join(home, "code", "app")
+        group, child = cu.group_for((path, ""), "x", base)
+        self.assertNotIn(os.path.basename(home), group + child)
+        self.assertEqual(group, "~")
+
+    def test_one_fast_reply_is_not_urgent(self):
+        data = {"speeds": {"fast": 1, "standard": 9999}}
+        self.assertEqual(cu.check_fast_mode(data, {}, {}).severity, "low")
+        data = {"speeds": {"fast": 100, "standard": 900}}
+        self.assertEqual(cu.check_fast_mode(data, {}, {}).severity, "high")
+
+    def test_session_depth_counts_replies_before_the_window(self):
+        tmp = tempfile.mkdtemp(prefix="cur-depth-")
+        try:
+            d = os.path.join(tmp, "p")
+            os.makedirs(d)
+            now = datetime.now(timezone.utc)
+            with open(os.path.join(d, "s.jsonl"), "w", encoding="utf-8") as fh:
+                for i in range(40):
+                    when = now - timedelta(days=9) if i < 30 else now - timedelta(hours=40 - i)
+                    fh.write(json.dumps({
+                        "timestamp": when.isoformat().replace("+00:00", "Z"),
+                        "message": {"id": "m{}".format(i), "model": "claude-opus-5-5",
+                                    "usage": {"input_tokens": 1, "output_tokens": 1}}}) + "\n")
+            data = cu.collect(tmp, 7)
+        finally:
+            shutil.rmtree(tmp)
+        # the 10 replies in the window are replies 31-40 of the session
+        self.assertEqual(data["turn_bands"][(1, 10)]["n"], 0)
+        self.assertEqual(data["responses"], 10)
 
 
 if __name__ == "__main__":
