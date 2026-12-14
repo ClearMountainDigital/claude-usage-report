@@ -367,5 +367,87 @@ class ThirdReview(unittest.TestCase):
         self.assertEqual(data["responses"], 10)
 
 
+class FourthReview(unittest.TestCase):
+    def test_sparkline_parts_are_even(self):
+        start = datetime(2026, 1, 1).date()
+        span = [start + timedelta(days=i) for i in range(31)]
+        sizes = [len(b) for b in cu.spark_buckets(span)]
+        self.assertEqual(sum(sizes), 31)
+        self.assertLessEqual(max(sizes) - min(sizes), 1)
+
+    def test_cache_finding_follows_the_saving(self):
+        # 5 reads per write saves a lot of money: no "isn't paying off" warning
+        data = {"tt_tokens": {"cache_write": 1_000_000, "cache_read": 5_000_000},
+                "cache_saved": 4.0, "cache_plain": 6.0, "grand_cost": 10.0}
+        f = cu.check_cache(data, {}, {})
+        self.assertTrue(f is None or f.severity == "good")
+        # writes that are never re-read lose money
+        data = {"tt_tokens": {"cache_write": 1_000_000, "cache_read": 100_000},
+                "cache_saved": -0.2, "cache_plain": 1.1, "grand_cost": 10.0}
+        self.assertEqual(cu.check_cache(data, {}, {}).severity, "medium")
+
+    def test_falling_cost_is_not_called_a_trend(self):
+        a = cu.analyse(by_day_data([10.0] * 10 + [1.0] * 8 + [30.0] + [1.0]))
+        title, body = cu.verdict(a, {})
+        self.assertIn("Going Down", title)
+        self.assertNotIn("real trend", body)
+
+    def test_one_busy_day_is_not_a_trend(self):
+        a = cu.analyse(by_day_data([5.0] * 18 + [100.0] + [5.0]))
+        _, body = cu.verdict(a, {})
+        self.assertNotIn("real trend", body)
+        self.assertIn("one busy day", body)
+
+    def test_api_key_alongside_subscription_is_mentioned(self):
+        saved = os.environ.get("ANTHROPIC_API_KEY")
+        os.environ["ANTHROPIC_API_KEY"] = "test-not-a-key"
+        try:
+            plan = Plan.detect(None, {"oauthAccount": {"billingType": "stripe_subscription"}})
+        finally:
+            if saved is None:
+                del os.environ["ANTHROPIC_API_KEY"]
+            else:
+                os.environ["ANTHROPIC_API_KEY"] = saved
+        self.assertTrue(plan.get("api_key_set"))
+        data = {"days": 30, "windows": {}}
+        saved_cells = cu.build_window_cells
+        cu.build_window_cells = lambda d: ""
+        try:
+            banner = cu.build_plan_banner(plan, data)
+        finally:
+            cu.build_window_cells = saved_cells
+        self.assertIn("ANTHROPIC_API_KEY", banner)
+
+    def test_y_axis_matches_the_bars(self):
+        html = cu.TEMPLATE.replace("__LABELPAD__", str(cu.CHART_LABEL_PAD))
+        rule = re.search(r"\.yaxis\{[^}]*\}", html).group(0)
+        self.assertIn("padding-top:{}px".format(cu.CHART_LABEL_PAD), rule)
+
+    def test_home_reached_through_a_link_is_hidden(self):
+        # not in the system temp folder: the report names those "Sandbox worktrees"
+        tmp = os.path.realpath(tempfile.mkdtemp(
+            prefix="cur-link-", dir=os.path.dirname(os.path.abspath(__file__))))
+        saved = cu.Path.home
+        try:
+            real = os.path.join(tmp, "real", "zzusername")
+            os.makedirs(os.path.join(real, "app"))
+            os.symlink(os.path.join(tmp, "real"), os.path.join(tmp, "link"))
+            cu.Path.home = staticmethod(lambda: cu.Path(os.path.join(tmp, "link", "zzusername")))
+            group, child = cu.group_for((os.path.join(real, "app"), ""), "x", os.sep)
+        finally:
+            cu.Path.home = saved
+            shutil.rmtree(tmp)
+        self.assertNotIn("zzusername", group + child)
+
+    def test_partial_match_above_home_hides_the_user_name(self):
+        saved = cu.Path.home
+        try:
+            cu.Path.home = staticmethod(lambda: cu.Path("/zzroot/zzusername"))
+            group, child = cu.group_for(("/zzroot", "zzusername-Documents-app"), "x", os.sep)
+        finally:
+            cu.Path.home = saved
+        self.assertNotIn("zzusername", group + child)
+
+
 if __name__ == "__main__":
     unittest.main()

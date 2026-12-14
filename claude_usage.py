@@ -298,6 +298,8 @@ def detect_plan():
         plan["kind"], plan["label"] = "other", billing.replace("_", " ").title()
     elif os.environ.get("ANTHROPIC_API_KEY"):
         plan.update(kind="api", label="API key")
+    # A key set beside a subscription means some work may be billed per token.
+    plan["api_key_set"] = plan["kind"] != "api" and bool(os.environ.get("ANTHROPIC_API_KEY"))
 
     cached = cfg.get("cachedUsageUtilization") or {}
     util = cached.get("utilization") or {}
@@ -459,20 +461,38 @@ def choose_base(paths):
         return base
 
 
+def _homes():
+    """The home folder as written and as stored on disk (they differ through a link)."""
+    home = str(Path.home())
+    real = os.path.realpath(home)
+    return [home] if real == home else [home, real]
+
+
 def _folder_name(path):
     """A folder's last name, but "~" for the home folder: that name is the user name."""
-    return "~" if path == str(Path.home()) else os.path.basename(path)
+    return "~" if path in _homes() else os.path.basename(path)
 
 
 def group_for(resolved, encoded, base):
     """(group name, child name) for one project."""
     path, extra = resolved
+    if path is not None and extra:
+        # The folder search stopped above the home folder: the unmatched rest
+        # starts with the user name. Treat it as a path inside home instead.
+        for h in _homes():
+            if _under(h, path) and h != path:
+                rel = _encode(os.path.relpath(h, path))
+                if extra == rel or extra.startswith(rel + "-"):
+                    path, extra = h, extra[len(rel):].lstrip("-")
+                    break
     if path is None:
         # The folder is gone. Drop the encoded home folder so the user name never
         # reaches a page people share, then name it from what is left.
-        home = _encode(str(Path.home()))
-        if encoded == home or encoded.startswith(home + "-"):
-            encoded = encoded[len(home):].lstrip("-") or "~"
+        for h in _homes():
+            home = _encode(h)
+            if encoded == home or encoded.startswith(home + "-"):
+                encoded = encoded[len(home):].lstrip("-") or "~"
+                break
         drive = DRIVE_RE.match(encoded)
         segs = [s for s in (drive.group(2) if drive else encoded).split("-") if s]
         return (segs[0] if segs else encoded, "-".join(segs[1:]) or encoded)
@@ -482,8 +502,8 @@ def group_for(resolved, encoded, base):
     if base and path == base and not extra:
         return ("{} (unscoped)".format(_folder_name(base)), _folder_name(base))
     if base and _under(path, base):
-        home = str(Path.home())
-        if _under(path, home) and _under(home, base) and home != base:
+        home = next((h for h in _homes() if _under(path, h)), None)
+        if home and _under(home, base) and home != base:
             # The base sits above the home folder: show the home folder as "~",
             # never by its name (the user name).
             segs = ["~"] + (os.path.relpath(path, home).split(os.sep) if path != home else [])
@@ -496,8 +516,8 @@ def group_for(resolved, encoded, base):
             return ("{} (unscoped)".format(_folder_name(base)), _folder_name(base))
         head, tail = segs[0], segs[1:]
         return (head, " › ".join(tail) if tail else head)
-    home = str(Path.home())
-    label = "~" + path[len(home):] if path.startswith(home) else path
+    home = next((h for h in _homes() if _under(path, h)), None)
+    label = "~" + path[len(home):] if home else path
     return ("Elsewhere", label + (" › " + extra if extra else ""))
 
 
@@ -552,6 +572,7 @@ def collect(claude_dir, days):
     tt_tokens = defaultdict(int)
     tt_cost = defaultdict(float)
     cache_saved = 0.0
+    cache_plain = 0.0   # what the cached tokens would have cost as plain input
     web_searches = 0
     web_search_cost = 0.0
     seen = set()
@@ -658,6 +679,7 @@ def collect(claude_dir, days):
                 p_in, p_w5, p_w1, p_rd, _ = request_prices(model, priced, speed, geo)
                 cache_saved += (priced["cache_read"] * (p_in - p_rd)
                                 - w5m * (p_w5 - p_in) - w1h * (p_w1 - p_in)) / 1e6
+                cache_plain += (priced["cache_read"] + w5m + w1h) * p_in / 1e6
 
                 local = dt.astimezone()
                 d = local.date()
@@ -744,6 +766,7 @@ def collect(claude_dir, days):
         "tt_tokens": dict(tt_tokens),
         "tt_cost": dict(tt_cost),
         "cache_saved": cache_saved,
+        "cache_plain": cache_plain,
         "web_searches": web_searches,
         "windows": limit_windows(events),
         "days": days,
@@ -833,15 +856,27 @@ def verdict(a, data):
     else:
         title = "Your Daily Cost Stayed About the Same"
 
-    near_end = a["peak_i"] >= n - max(2, n // 3)
-    tail = ("So this is a real trend, not a one-off." if near_end
-            else "Your busiest day was in the middle, so the trend is flatter than it looks.")
+    third = max(2, n // 3)
+    where = ("near the end" if a["peak_i"] >= n - third else
+             "near the start" if a["peak_i"] < third else "in the middle")
+    tail = ""
+    if first_half > 0 and ratio >= 1.25:
+        # Is the rise every day, or one busy day? Take the busiest day out and look again.
+        e_cost, e_n, l_cost, l_n = first_half, early, last_half, late
+        if a["peak_i"] >= a["half"]:
+            l_cost, l_n = l_cost - a["max_day"], l_n - 1
+        else:
+            e_cost, e_n = e_cost - a["max_day"], e_n - 1
+        ratio_x = safe_div(safe_div(l_cost, l_n), safe_div(e_cost, e_n), 0.0)
+        tail = (" Even without that day, the second half cost {} as much per day, so "
+                "this is a real trend.".format(fmt_mult(ratio_x)) if ratio_x >= 1.25 else
+                " Without that day, most of the rise goes away, so it was one busy day, "
+                "not a trend.")
     body = ("The first {} days cost {}. The last {} cost {}{}. Your busiest day was {}, "
-            "at {}, {}. {}").format(
+            "at {}, {}.{}").format(
         early, fmt_cost(first_half), late, fmt_cost(last_half),
         ", or {} as much per day".format(fmt_mult(ratio)) if first_half > 0 else "",
-        fmt_day(a["peak_date"]), fmt_cost(a["max_day"]),
-        "near the end" if near_end else "in the middle", tail)
+        fmt_day(a["peak_date"]), fmt_cost(a["max_day"]), where, tail)
     return title, body
 
 
@@ -988,27 +1023,32 @@ def check_concentration(data, a, plan, groups):
 
 
 def check_cache(data, a, plan):
-    """Cache reads are ~10x cheaper than fresh input; a poor ratio means cold starts."""
+    """Judge caching by the money it saved, not by a fixed read-to-write ratio."""
     cw = data["tt_tokens"].get("cache_write", 0)
     cr = data["tt_tokens"].get("cache_read", 0)
-    if not cw:
+    plain = data.get("cache_plain", 0.0)
+    if not cw or plain <= 0:
         return None
     ratio = cr / cw
-    pct = safe_div(data["cache_saved"], data["grand_cost"] + data["cache_saved"]) * 100
-    if ratio >= 8:
+    # Share of the price of the cached tokens that caching took off.
+    pct = data["cache_saved"] / plain * 100
+    if pct >= 50:
         return Finding(
             "cache", "good", "Caching Is Working Well",
             "Claude re-read {:.0f} tokens from the cache for every 1 it saved there, "
-            "which took {} off the price".format(ratio, fmt_pct(pct)),
+            "which took {} off the price of those tokens".format(ratio, fmt_pct(pct)),
             "Claude saves the parts of a conversation it will need again (that's the "
             "cache) and re-reads them later for a small part of the normal price: "
             "between a tenth and a fortieth, depending on the model. Lots of re-reading "
             "for each save means your sessions run long enough for that to pay off.",
-            "Nothing to change here. This is close to the best case.")
+            "Nothing to change here.")
+    if pct >= 20:
+        return None
     return Finding(
         "cache", "medium", "Caching Isn't Paying Off Yet",
-        "Claude re-reads only {:.1f} tokens from the cache for every 1 it saves "
-        "there".format(ratio),
+        "Claude re-reads only {:.1f} tokens from the cache for every 1 it saves there, "
+        "so caching took just {} off the price of those tokens".format(
+            ratio, fmt_pct(max(0.0, pct))),
         "Saving to the cache costs a little more than normal input. You get that back "
         "when later replies re-read it cheaply. Lots of very short sessions pay the "
         "extra but don't last long enough to get it back.",
@@ -1373,6 +1413,13 @@ def build_model_rows(data, order, mcolor):
     return "\n".join(rows), insight
 
 
+def spark_buckets(span):
+    """The period cut into SPARK_SEGMENTS runs of days, as even as the count allows."""
+    n = len(span)
+    k = max(1, min(SPARK_SEGMENTS, n))
+    return [span[i * n // k:(i + 1) * n // k] for i in range(k)]
+
+
 def build_groups(data, a, mcolor):
     """Section 05 — projects folded into the folder tree they came from."""
     span, grand = a["span"], data["grand_cost"]
@@ -1387,9 +1434,7 @@ def build_groups(data, a, mcolor):
         for d, c in p["by_day"].items():
             g["by_day"][d] += c
 
-    # sparkline buckets: the window cut into SPARK_SEGMENTS contiguous slices
-    size = max(1, -(-len(span) // SPARK_SEGMENTS))
-    buckets = [span[i:i + size] for i in range(0, len(span), size)]
+    buckets = spark_buckets(span)
     last = span[-1]
     wk_now = [d for d in span if d > last - timedelta(days=7)]
     wk_prev = [d for d in span if last - timedelta(days=14) < d <= last - timedelta(days=7)]
@@ -1403,7 +1448,8 @@ def build_groups(data, a, mcolor):
         dominant = max(by_model, key=lambda m: by_model[m])
         gcolor = mcolor.get(dominant, "var(--accent)")
 
-        vals = [sum(g["by_day"].get(d, 0.0) for d in b) for b in buckets]
+        # Average per day, so a part one day shorter doesn't look like a drop.
+        vals = [sum(g["by_day"].get(d, 0.0) for d in b) / len(b) for b in buckets]
         vmax = max(vals) or 1.0
         spark = "".join(
             '<div class="sp" style="height:{h}px;background:{c};opacity:{o}"></div>'.format(
@@ -1467,7 +1513,7 @@ def build_groups(data, a, mcolor):
             '<div class="grp-cp">{pct} of total</div></div></summary>'
             '<div class="grp-comp">{comp}</div><div class="grp-body">{kids}</div></details>'.format(
                 chev=CHEVRON, gc=gcolor, name=esc(name), meta=esc(meta),
-                sptitle=esc("Cost over the period, in {} equal parts".format(len(buckets))),
+                sptitle=esc("Average cost per day, over the period in {} parts".format(len(buckets))),
                 spark=spark, dc=dcolor, delta=esc(delta),
                 tok=fmt_tokens(g["tokens"]), cost=fmt_cost(g["cost"]),
                 pct=fmt_pct(safe_div(g["cost"], grand) * 100), comp=comp, kids="".join(kids)))
@@ -1595,6 +1641,11 @@ def build_plan_banner(plan, data):
         lede = ("We couldn't tell how you pay for Claude, so use the dollar figures to "
                 "<b>compare</b> projects and models with each other, not to predict a "
                 "bill.")
+
+    if plan.get("api_key_set"):
+        lede += (" An API key is also set on this computer (<code class=\"mono\">"
+                 "ANTHROPIC_API_KEY</code>). Any work Claude Code did with that key is "
+                 "billed per token, so for that work these figures are real charges.")
 
     limits = ""
     if plan["limits"]:
@@ -1900,6 +1951,7 @@ header.top{display:flex;justify-content:space-between;align-items:flex-end;gap:2
 .chart-legend .sw{width:12px;height:12px;border-radius:2px;flex:none}
 .plot{display:flex;gap:16px}
 .yaxis{display:flex;flex-direction:column;justify-content:space-between;height:__CHARTH__px;text-align:right;
+  box-sizing:border-box;padding-top:__LABELPAD__px;
   font-size:12px;line-height:1;color:var(--body);flex:none}
 .plotarea{flex:1;min-width:0}
 .chart{position:relative;height:__CHARTH__px;display:flex;align-items:flex-end;gap:4px;
@@ -2324,6 +2376,7 @@ def build_html(data, days):
         "__LIGHT__": LIGHT_VARS,
         "__DARK__": DARK_VARS,
         "__CHARTH__": str(CHART_H),
+        "__LABELPAD__": str(CHART_LABEL_PAD),
         "__RANGE__": "{} &rarr; {}".format(a["span"][0].isoformat(), a["span"][-1].isoformat()),
         "__SPANDAYS__": str(len(a["daily"])),
         "__ACTIVEDAYS__": str(a["active_days"]),
