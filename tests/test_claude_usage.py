@@ -289,5 +289,47 @@ class Plan(unittest.TestCase):
         self.assertEqual([l["label"] for l in old["limits"]], ["7-day window"])
 
 
+class SecondReview(unittest.TestCase):
+    def test_base_at_root_still_groups(self):
+        base = cu.choose_base(["/Users/me/app", "/opt/tool"])
+        self.assertEqual(base, "/")
+        self.assertEqual(cu.group_for(("/opt/tool", ""), "-opt-tool", base)[0], "opt")
+
+    def test_temp_root_is_scratch(self):
+        self.assertTrue(cu._is_scratch("/private/tmp"))
+
+    def test_deleted_folder_hides_the_home_folder(self):
+        home = cu._encode(str(cu.Path.home()))
+        group, child = cu.group_for((None, ""), home + "-Documents-old-app", None)
+        user = os.path.basename(str(cu.Path.home()))
+        self.assertNotIn(user, group + child)
+
+    def test_home_folder_is_shown_as_tilde(self):
+        home = str(cu.Path.home())
+        group, child = cu.group_for((home, ""), "x", home)
+        self.assertNotIn(os.path.basename(home), group + child)
+
+    def test_odd_effort_value_does_not_stop_the_report(self):
+        tmp = tempfile.mkdtemp(prefix="cur-effort-")
+        try:
+            d = os.path.join(tmp, "p")
+            os.makedirs(d)
+            ts = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+            with open(os.path.join(d, "s.jsonl"), "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"timestamp": ts, "effort": {"level": "high"}, "message": {
+                    "id": "m1", "model": "claude-opus-5-5",
+                    "usage": {"input_tokens": 1, "output_tokens": 1}}}) + "\n")
+            data = cu.collect(tmp, 30)
+        finally:
+            shutil.rmtree(tmp)
+        self.assertEqual(data["responses"], 1)
+
+    def test_short_window_hides_seven_day_cells(self):
+        data = {"windows": cu.limit_windows([(datetime.now(timezone.utc), 1.0)]), "days": 2}
+        self.assertNotIn("7 days", cu.build_window_cells(data))
+        data["days"] = 30
+        self.assertIn("7 days", cu.build_window_cells(data))
+
+
 if __name__ == "__main__":
     unittest.main()

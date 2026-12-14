@@ -406,8 +406,13 @@ def resolve_project_path(encoded):
 TMP_ROOTS = ("/private/tmp", "/tmp", "/private/var/folders", "/var/folders")
 
 
+def _under(path, base):
+    """True when path is base itself or sits inside it (works for base "/")."""
+    return path == base or path.startswith(os.path.join(base, ""))
+
+
 def _is_scratch(path):
-    return any(path.startswith(r + os.sep) for r in TMP_ROOTS)
+    return any(_under(path, r) for r in TMP_ROOTS)
 
 
 def _tidy_segments(segs):
@@ -444,7 +449,7 @@ def choose_base(paths):
         nxt = set()
         deeper = 0
         for p in real:
-            if p == base or not p.startswith(base + os.sep):
+            if p == base or not _under(p, base):
                 continue
             deeper += 1
             nxt.add(os.path.relpath(p, base).split(os.sep)[0])
@@ -454,10 +459,20 @@ def choose_base(paths):
         return base
 
 
+def _folder_name(path):
+    """A folder's last name, but "~" for the home folder: that name is the user name."""
+    return "~" if path == str(Path.home()) else os.path.basename(path)
+
+
 def group_for(resolved, encoded, base):
     """(group name, child name) for one project."""
     path, extra = resolved
     if path is None:
+        # The folder is gone. Drop the encoded home folder so the user name never
+        # reaches a page people share, then name it from what is left.
+        home = _encode(str(Path.home()))
+        if encoded == home or encoded.startswith(home + "-"):
+            encoded = encoded[len(home):].lstrip("-") or "~"
         drive = DRIVE_RE.match(encoded)
         segs = [s for s in (drive.group(2) if drive else encoded).split("-") if s]
         return (segs[0] if segs else encoded, "-".join(segs[1:]) or encoded)
@@ -465,14 +480,14 @@ def group_for(resolved, encoded, base):
         # The tail below a temp session dir is the only part worth naming.
         return ("Sandbox worktrees", extra or os.path.basename(path))
     if base and path == base and not extra:
-        return ("{} (unscoped)".format(os.path.basename(base)), os.path.basename(base))
-    if base and (path == base or path.startswith(base + os.sep)):
+        return ("{} (unscoped)".format(_folder_name(base)), _folder_name(base))
+    if base and _under(path, base):
         segs = os.path.relpath(path, base).split(os.sep) if path != base else []
         if extra:
             segs = segs + [extra]
         segs = _tidy_segments([s for s in segs if s and s != "."])
         if not segs:
-            return ("{} (unscoped)".format(os.path.basename(base)), os.path.basename(base))
+            return ("{} (unscoped)".format(_folder_name(base)), _folder_name(base))
         head, tail = segs[0], segs[1:]
         return (head, " › ".join(tail) if tail else head)
     home = str(Path.home())
@@ -640,7 +655,7 @@ def collect(claude_dir, days):
 
                 model_turns[model] += 1
                 speeds[usage.get("speed") or "standard"] += 1
-                if obj.get("effort"):
+                if isinstance(obj.get("effort"), str) and obj["effort"]:
                     efforts[obj["effort"]] += 1
                 lane_cost["subagent" if obj.get("isSidechain") else "main"] += cost
                 session_turns[f] += 1
@@ -716,6 +731,7 @@ def collect(claude_dir, days):
         "cache_saved": cache_saved,
         "web_searches": web_searches,
         "windows": limit_windows(events),
+        "days": days,
         "web_search_cost": web_search_cost,
         "grand_cost": grand_cost,
         "grand_tokens": grand_tok,
@@ -1511,6 +1527,8 @@ def build_window_cells(data):
         v = w.get(key)
         if not v:
             continue
+        if key == "seven_day" and data.get("days", 30) < 7:
+            continue        # fewer than 7 days were read: the figure would be too low
         cells.append(
             '<div class="lim"><div class="lim-l">Last {l}</div>'
             '<div class="lim-v">{c}</div><div class="lim-s">ending now</div></div>'
@@ -1569,6 +1587,10 @@ def build_plan_banner(plan, data):
                 'on this computer, so this measures the same windows from your logs. '
                 'The <code class="mono">/usage</code> command in Claude Code shows the real '
                 'percentages.</p>')
+        if data.get("days", 30) < 7:
+            note += ('<p class="lim-note">The 7-day windows need at least 7 days of logs. '
+                     'Run the report with <code class="mono">--days 7</code> or more to '
+                     'see them.</p>')
         limits += ('<div class="limits"><div class="limits-hd">Usage in your limit windows '
                    '<span>(API-equivalent)</span></div><div class="limits-row">{}</div>{}</div>'
                    .format(build_window_cells(data), note))
