@@ -300,9 +300,13 @@ def settings_for(claude_dir=None):
         if cd in (os.path.realpath(folder), os.path.realpath(os.path.join(folder, "projects"))):
             return settings, True
     conf = os.path.dirname(cd) if os.path.basename(cd) == "projects" else cd
-    if conf == os.path.realpath(home):
+    # A copied home folder keeps its settings beside .claude, as ~/.claude.json
+    # sits beside ~/.claude. A CLAUDE_CONFIG_DIR-style folder keeps them inside.
+    settings = (os.path.join(os.path.dirname(conf), ".claude.json")
+                if os.path.basename(conf) == ".claude" else os.path.join(conf, ".claude.json"))
+    if os.path.dirname(settings) == os.path.realpath(home):
         return None, False      # ~/.claude.json belongs to this computer's account
-    return os.path.join(conf, ".claude.json"), False
+    return settings, False
 
 
 def detect_plan(claude_dir=None):
@@ -667,16 +671,19 @@ def reply_price(msg, usage):
     return model, priced, parts, cost + fee, searches, fee, speed, geo
 
 
-def reply_lane(proj, sid, obj, run=0):
-    """The conversation a reply belongs to: the main session, or one subagent in it.
+def reply_lane(f, obj, run=0):
+    """The conversation a reply belongs to, within its log file: the main
+    conversation, or one subagent in it. Depth is counted by position in the file,
+    copies of earlier replies included, so a resumed session's log gives the same
+    depths whichever file is read first.
 
     Older logs have no agentId: there, each unbroken run of subagent lines in the
     file is taken as one subagent.
     """
     if not obj.get("isSidechain"):
-        return (proj, sid, None)
+        return (f, None)
     agent = obj.get("agentId")
-    return (proj, sid, agent if isinstance(agent, str) and agent else "run{}".format(run))
+    return (f, agent if isinstance(agent, str) and agent else "run{}".format(run))
 
 
 def collect(claude_dir, days):
@@ -764,7 +771,10 @@ def collect(claude_dir, days):
                     # in their session.
                     mid = msg.get("id")
                     key = (mid, usage.get("output_tokens"))
-                    if not (mid and key in seen) and not str(msg.get("model") or "").startswith("<"):
+                    if str(msg.get("model") or "").startswith("<"):
+                        continue
+                    earlier_turns[reply_lane(f, obj, run[0])] += 1
+                    if not (mid and key in seen):
                         if mid:
                             seen.add(key)
                         if dt >= limit_from:
@@ -772,13 +782,14 @@ def collect(claude_dir, days):
                             r = reply_price(msg, usage)
                             if r is not None:
                                 events.append((dt, r[3]))
-                        old_sid = obj.get("sessionId")
-                        old_sid = old_sid if isinstance(old_sid, str) and old_sid else file_sid
-                        earlier_turns[reply_lane(proj, old_sid, obj, run[0])] += 1
                     continue
                 mid = msg.get("id")
                 key = (mid, usage.get("output_tokens"))
                 if mid and key in seen:
+                    # A copy (a resumed session's log): not counted again, but it
+                    # still sets how deep later replies in this file sit.
+                    if not str(msg.get("model") or "").startswith("<"):
+                        lane_turns[reply_lane(f, obj, run[0])] += 1
                     continue
                 if mid:
                     seen.add(key)
@@ -833,7 +844,7 @@ def collect(claude_dir, days):
                 ctx = toks["cache_read"] + toks["cache_write"] + toks["input"]
                 # Depth within its own conversation: older logs keep subagent
                 # replies in the main session's file.
-                lane = reply_lane(proj, sid, obj, run[0])
+                lane = reply_lane(f, obj, run[0])
                 lane_turns[lane] += 1
                 n = earlier_turns[lane] + lane_turns[lane]
                 for band in TURN_BANDS:
@@ -1399,9 +1410,16 @@ def build_kpis(a, data, context_tax, cache_pct):
         for l, v, s, c, acc in kpis)
 
 
+def chart_gap(n):
+    """Pixels between day bars: less room per day on longer periods."""
+    return 4 if n <= 31 else 1 if n <= 90 else 0
+
+
 def build_cadence(a):
     daily, span, max_day = a["daily"], a["span"], a["max_day"]
     n = len(daily)
+    # About 15 day labels at most, so they never run into each other.
+    step = 1 if n <= 31 else -(-n // 15)
     plot = CHART_H - CHART_LABEL_PAD
     show_cost = n <= 20
 
@@ -1422,8 +1440,9 @@ def build_cadence(a):
             '<div class="xlab"><div class="xd" style="color:{dc};font-weight:{fw}">{dom}</div>'
             '<div class="xw">{wd}</div></div>'.format(
                 dc="var(--heading)" if c > 0 else "var(--subtle)",
-                fw="700" if is_peak else "400", dom=d.day,
-                wd=WEEKDAYS[(d.weekday() + 1) % 7][0].upper()))
+                fw="700" if is_peak else "400",
+                dom=d.day if i % step == 0 else "",
+                wd=WEEKDAYS[(d.weekday() + 1) % 7][0].upper() if step == 1 else ""))
 
     scale = 100.0 * plot / CHART_H
     pts = " ".join("{:.2f},{:.2f}".format((i + 0.5) / n * 100,
@@ -2111,13 +2130,14 @@ header.top{display:flex;justify-content:space-between;align-items:flex-end;gap:2
   box-sizing:border-box;padding-top:__LABELPAD__px;
   font-size:12px;line-height:1;color:var(--body);flex:none}
 .plotarea{flex:1;min-width:0}
-.chart{position:relative;height:__CHARTH__px;display:flex;align-items:flex-end;gap:4px;
+.chart{position:relative;height:__CHARTH__px;display:flex;align-items:flex-end;gap:__BARGAP__px;
   border-bottom:1px solid var(--border-strong)}
 .bar{flex:1;min-width:0;height:100%;display:flex;flex-direction:column;justify-content:flex-end;align-items:stretch}
 .bar-lbl{font-size:12px;font-weight:600;text-align:center;margin-bottom:4px;white-space:nowrap}
 .bar-col{border-radius:4px 4px 0 0}
 .overlay{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;overflow:visible}
-.xaxis{display:flex;gap:4px;margin-top:8px}
+.xaxis{display:flex;gap:__BARGAP__px;margin-top:8px}
+.xd{white-space:nowrap}
 .xlab{flex:1;min-width:0;text-align:center;line-height:1.3}
 .xd{font-size:12px}
 .xw{font-size:12px;color:var(--body)}
@@ -2287,7 +2307,7 @@ footer{margin-top:64px;padding-top:32px;border-top:1px solid var(--border)}
   .kid-k{display:none}
   .mm{grid-template-columns:96px 1fr 72px}
   .kid-body{padding-left:8px}
-  .chart{gap:2px}.xaxis{gap:2px}
+  .chart{gap:__BARGAPSM__px}.xaxis{gap:__BARGAPSM__px}
   .xlab:nth-child(even) .xd,.xw{visibility:hidden}
   .xw{display:none}
   .bar-lbl{display:none}
@@ -2533,6 +2553,8 @@ def build_html(data, days):
         "__LIGHT__": LIGHT_VARS,
         "__DARK__": DARK_VARS,
         "__CHARTH__": str(CHART_H),
+        "__BARGAP__": str(chart_gap(len(a["daily"]))),
+        "__BARGAPSM__": str(min(2, chart_gap(len(a["daily"])))),
         "__LABELPAD__": str(CHART_LABEL_PAD),
         "__RANGE__": "{} &rarr; {}".format(a["span"][0].isoformat(), a["span"][-1].isoformat()),
         "__SPANDAYS__": str(len(a["daily"])),

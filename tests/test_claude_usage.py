@@ -849,5 +849,59 @@ class TenthReview(unittest.TestCase):
         self.assertEqual(data["responses"], 1)
 
 
+class EleventhReview(unittest.TestCase):
+    def test_resumed_session_depth_does_not_depend_on_file_order(self):
+        # A resumed log copies the first log's 40 replies and adds 20: the new ones
+        # are replies 41 to 60, whichever file is read first. Both name orders run,
+        # so one of them always reads the original first.
+        now = datetime.now(timezone.utc)
+
+        def reply(i, mid):
+            return json.dumps({
+                "timestamp": (now - timedelta(minutes=100 - i)).isoformat()
+                .replace("+00:00", "Z"),
+                "message": {"id": mid, "model": "claude-opus-5-5",
+                            "usage": {"input_tokens": 1, "output_tokens": 1}}}) + "\n"
+        for original, resumed in (("a", "b"), ("b", "a")):
+            tmp = tempfile.mkdtemp(prefix="cur-resume-")
+            try:
+                d = os.path.join(tmp, "p")
+                os.makedirs(d)
+                with open(os.path.join(d, original + ".jsonl"), "w", encoding="utf-8") as fh:
+                    fh.writelines(reply(i, "m{}".format(i)) for i in range(40))
+                with open(os.path.join(d, resumed + ".jsonl"), "w", encoding="utf-8") as fh:
+                    fh.writelines(reply(i, "m{}".format(i)) for i in range(40))
+                    fh.writelines(reply(40 + i, "n{}".format(i)) for i in range(20))
+                data = cu.collect(tmp, 7)
+            finally:
+                shutil.rmtree(tmp)
+            bands = {band: b["n"] for band, b in data["turn_bands"].items()}
+            self.assertEqual(data["responses"], 60)
+            self.assertEqual(bands[(1, 10)], 10, original)
+            self.assertEqual(bands[(51, 100)], 10, original)
+
+    def test_copied_home_reads_the_file_beside_dot_claude(self):
+        copy = os.path.realpath(tempfile.mkdtemp(prefix="cur-copy2-"))
+        saved_env = {k: os.environ.pop(k, None) for k in ENV_KEYS}
+        try:
+            os.makedirs(os.path.join(copy, ".claude", "projects"))
+            settings, local = cu.settings_for(os.path.join(copy, ".claude", "projects"))
+        finally:
+            for k, v in saved_env.items():
+                if v is not None:
+                    os.environ[k] = v
+            shutil.rmtree(copy)
+        self.assertFalse(local)
+        self.assertEqual(settings, os.path.join(copy, ".claude.json"))
+
+    def test_long_periods_keep_a_readable_chart(self):
+        a = cu.analyse(by_day_data([5.0] * 365))
+        labels = cu.build_cadence(a)[1]
+        shown_days = re.findall(r'class="xd"[^>]*>(\d+)<', labels)
+        self.assertLessEqual(len(shown_days), 16)
+        self.assertEqual(cu.chart_gap(365), 0)
+        self.assertEqual(cu.chart_gap(30), 4)
+
+
 if __name__ == "__main__":
     unittest.main()
