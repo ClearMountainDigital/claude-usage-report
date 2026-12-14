@@ -204,7 +204,8 @@ class Analysis(unittest.TestCase):
         a = cu.analyse(by_day_data([10.0] * 7 + [0.0] * 14))
         self.assertEqual(a["span"][-1], datetime.now().astimezone().date())
         self.assertEqual(a["rate7"], 0.0)
-        self.assertEqual(a["idle"], 14)
+        # today isn't over, so it isn't counted as a day without use
+        self.assertEqual(a["idle"], 13)
 
     def test_halves_compared_per_day(self):
         # steady $10/day over an odd number of days is steady, not climbing
@@ -1058,6 +1059,52 @@ class FifteenthReview(unittest.TestCase):
         bars = cu.build_comp_bars(self.data())
         self.assertIn("$520.00", bars)
         self.assertIn("$20.00", bars)
+
+
+class SixteenthReview(unittest.TestCase):
+    def test_catch_all_groups_are_not_called_a_project(self):
+        data = {"grand_cost": 100.0}
+        groups = [("Folders not found", 60.0), ("app", 20.0), ("site", 10.0), ("cli", 10.0)]
+        f = cu.check_concentration(data, {}, {}, groups)
+        self.assertTrue(f is None or "Folders not found" not in f.stat + f.action)
+        groups = [("Sandbox worktrees", 60.0), ("app", 30.0), ("site", 5.0), ("cli", 5.0)]
+        f = cu.check_concentration(data, {}, {}, groups)
+        self.assertTrue(f is None or "Sandbox" not in f.stat + f.action)
+
+    def test_today_is_not_a_full_day(self):
+        # steady $10 a day, and nothing yet today
+        a = cu.analyse(by_day_data([10.0] * 20 + [0.0]))
+        self.assertAlmostEqual(a["rate7"], 10.0)
+        self.assertAlmostEqual(a["pace"], 300.0)
+        self.assertEqual(a["idle"], 0)
+        span = a["span"]
+        by_day = {d: 10.0 for d in span[:-1]}
+        self.assertAlmostEqual(cu.week_change(by_day, span, span[0]), 0.0)
+
+    def test_stray_file_does_not_merge_projects(self):
+        tmp = tempfile.mkdtemp(prefix="cur-stray-")
+        try:
+            for name in ("-a-one", "-a-two"):
+                write_replies(os.path.join(tmp, name, "s.jsonl"), [("s", None)])
+            with open(os.path.join(tmp, "notes.jsonl"), "w", encoding="utf-8") as fh:
+                fh.write("{}\n")
+            saved = cu.resolve_project_path
+            cu.resolve_project_path = lambda encoded: (None, encoded)
+            try:
+                data = cu.collect(tmp, 7)
+            finally:
+                cu.resolve_project_path = saved
+        finally:
+            shutil.rmtree(tmp)
+        self.assertEqual(len(data["projects"]), 2)
+
+    def test_long_folder_names_still_match(self):
+        # Coded paths over 200 characters are cut to 200, then "-" and a hash.
+        cwd = "/Users/zzme/" + "/".join(["a-very-long-folder-name-{}".format(i) for i in range(9)])
+        coded = cu._encode(cwd)
+        self.assertGreater(len(coded), 200)
+        folder = coded[:200] + "-x1y2z3"
+        self.assertEqual(cu.project_path(folder, cu.Counter({cwd: 2})), cwd)
 
 
 if __name__ == "__main__":

@@ -556,7 +556,9 @@ def project_path(encoded, cwds):
     logs without it fall back to finding a folder that still exists.
     """
     for cwd, _ in cwds.most_common():
-        if _encode(cwd) == encoded:
+        coded = _encode(cwd)
+        # Over 200 characters, Claude Code keeps the first 200 and adds "-<hash>".
+        if coded == encoded or (len(coded) > 200 and encoded.startswith(coded[:200] + "-")):
             return cwd
     path, left = resolve_project_path(encoded)
     return path if path and not left else None
@@ -702,7 +704,8 @@ def collect(claude_dir, days):
         claude_dir = os.path.join(claude_dir, "projects")
     files = glob.glob(os.path.join(claude_dir, "**", "*.jsonl"), recursive=True)
     # Pointed at one project's folder: its session logs sit right in it.
-    one_project = bool(glob.glob(os.path.join(claude_dir, "*.jsonl")))
+    one_project = (bool(glob.glob(os.path.join(claude_dir, "*.jsonl")))
+                   and not glob.glob(os.path.join(claude_dir, "*", "*.jsonl")))
     if not files:
         return None
 
@@ -981,6 +984,12 @@ def analyse(data):
     # Compare cost per day: with an odd day count the back half is one day longer.
     ratio = safe_div(safe_div(last_half, n - half), safe_div(first_half, half), 0.0)
 
+    # Today isn't over: the 7-day rate, the monthly estimate and the count of
+    # days without use go by full days only. The chart still shows today.
+    today = datetime.now().astimezone().date()
+    full = daily[:-1] if span[-1] == today and n > 1 else daily
+    rate7 = sum(full[-7:]) / len(full[-7:])
+
     return {
         "span": span,
         "daily": daily,
@@ -989,9 +998,9 @@ def analyse(data):
         "peak_i": peak_i,
         "mean": mean,
         "trail": trail,
-        "rate7": trail[-1],
-        "pace": trail[-1] * 30,
-        "idle": sum(1 for v in daily if v == 0),
+        "rate7": rate7,
+        "pace": rate7 * 30,
+        "idle": sum(1 for v in full if v == 0),
         "active_days": len(active),
         "first_half": first_half,
         "last_half": last_half,
@@ -1167,8 +1176,15 @@ def check_context_growth(data, a, plan):
         impact=min(0.35, deep / data["grand_cost"] * 0.3))
 
 
+CATCH_ALL_GROUPS = ("Folders not found", "Sandbox worktrees")
+
+
 def check_concentration(data, a, plan, groups):
     """One workstream dominating is the highest-leverage place to change habits."""
+    # "Folders not found", "Sandbox worktrees" and "<x> (unscoped)" gather
+    # unrelated projects: they aren't one place to change habits.
+    groups = [g for g in groups if g[0] not in CATCH_ALL_GROUPS
+              and not g[0].endswith(" (unscoped)")]
     if not groups:
         return None
     name, cost = groups[0]
@@ -1413,7 +1429,7 @@ def build_kpis(a, data, context_tax, cache_pct):
         ("Estimated cost", fmt_cost(data["grand_cost"]),
          "{} days, about {} a day".format(len(a["daily"]), fmt_cost(a["mean"])),
          "var(--accent)", True),
-        ("A month at this rate", fmt_cost0(a["pace"]), "based on your last 7 days",
+        ("A month at this rate", fmt_cost0(a["pace"]), "based on your last 7 full days",
          "var(--heading)", False),
         ("Saved by caching", fmt_cost0(data["cache_saved"]),
          ("{} off the cached tokens, so caching is doing its job".format(fmt_pct(cache_pct))
@@ -1625,6 +1641,8 @@ def week_change(by_day, span, since):
     when only the last week has use.
     """
     last = span[-1]
+    if last == datetime.now().astimezone().date():
+        last -= timedelta(days=1)       # today isn't over: compare full weeks
     if since > last - timedelta(days=13):
         return None
     now = sum(by_day.get(last - timedelta(days=i), 0.0) for i in range(7))
@@ -2397,7 +2415,7 @@ footer{margin-top:64px;padding-top:32px;border-top:1px solid var(--border)}
       <div class="card">
         <h3 class="pace-lbl">Where You&rsquo;re Heading</h3>
         <div class="pace-big"><div class="v">__PACE__</div><div class="u">for 30 days</div></div>
-        <p class="pace-sub">If every day costs what your last 7 days did: <b>__RATE7__</b> a day.</p>
+        <p class="pace-sub">If every day costs what your last 7 full days did: <b>__RATE7__</b> a day.</p>
         <div class="pace-rule"></div>
         __PACEROWS__
       </div>
