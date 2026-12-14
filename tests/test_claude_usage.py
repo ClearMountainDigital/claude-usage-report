@@ -224,7 +224,7 @@ class Analysis(unittest.TestCase):
     def test_single_day(self):
         a = cu.analyse(by_day_data([7.0]))
         title, body = cu.verdict(a, {})
-        self.assertIn("One Day", title)
+        self.assertIn("One Day Has Use", title)
         self.assertNotIn("first 0 days", body)
 
     def test_peak_compared_with_the_week_before_it(self):
@@ -1157,7 +1157,7 @@ class SeventeenthReview(unittest.TestCase):
         self.assertNotIn("last 0", rows)
         title, _ = cu.verdict(a, {})
         self.assertNotIn("Going Down", title)
-        self.assertIn("One Day", title)
+        self.assertIn("One Day Has Use", title)
 
 
 class EighteenthReview(unittest.TestCase):
@@ -1219,6 +1219,14 @@ class TwentyFirstReview(unittest.TestCase):
         got = names({"a": "/zzhome/code/Folders not found", "b": "/zzhome/code/site",
                      "c": None}, home="/zzhome")
         self.assertNotEqual(got["a"][0], got["c"][0])
+
+
+class TwentySecondReview(unittest.TestCase):
+    def test_one_day_headline_is_about_the_period(self):
+        title, body = cu.verdict(cu.analyse(by_day_data([10.0])), {})
+        self.assertNotIn("So Far", title)
+        self.assertIn("This Period", title)
+        self.assertIn("--days", body)
 
 
 if __name__ == "__main__":

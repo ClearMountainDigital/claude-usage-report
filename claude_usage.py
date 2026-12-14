@@ -1056,9 +1056,10 @@ def verdict(a, data):
     early, late = a["half"], n - a["half"]
 
     if n < 2:
-        return ("You've Only Used Claude Code on One Day So Far",
-                "That day was {} and cost {}. Run the report again in a few days to "
-                "see a trend.".format(fmt_day(a["peak_date"]), fmt_cost(a["max_day"])))
+        return ("Only One Day Has Use in This Period",
+                "That day was {} and cost {}. To see a trend, look further back with "
+                "--days 90, or run the report again in a few days.".format(
+                    fmt_day(a["peak_date"]), fmt_cost(a["max_day"])))
     if first_half <= 0:
         title = "All of This Period's Cost Came in the Second Half"
     elif ratio >= 2:
