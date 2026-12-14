@@ -1207,5 +1207,19 @@ class TwentiethReview(unittest.TestCase):
         self.assertAlmostEqual(data["grand_cost"], 20.0)
 
 
+class TwentyFirstReview(unittest.TestCase):
+    def test_same_name_in_two_places_is_two_groups(self):
+        got = names({"a": "/zzhome/code/app/x", "b": "/zzhome/code/site",
+                     "c": "/opt/app/y", "d": "/opt/tool"}, home="/zzhome")
+        self.assertNotEqual(got["a"][0], got["c"][0])
+        self.assertIn("app", got["a"][0])
+        self.assertIn("app", got["c"][0])
+
+    def test_folder_named_like_a_catch_all_group(self):
+        got = names({"a": "/zzhome/code/Folders not found", "b": "/zzhome/code/site",
+                     "c": None}, home="/zzhome")
+        self.assertNotEqual(got["a"][0], got["c"][0])
+
+
 if __name__ == "__main__":
     unittest.main()

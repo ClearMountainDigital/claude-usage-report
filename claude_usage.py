@@ -606,12 +606,22 @@ def name_projects(real):
     others = [s for s in shown.values() if not _p_under(s, "~")]
     home_base = (choose_base(in_home) if len(in_home) > 1 else None) or "~"
     other_base = choose_base(others) if len(others) > 1 else None
+    bases = {}
     for proj, s in shown.items():
         if _p_under(s, "~"):
-            base = home_base
+            bases[proj] = home_base
         else:
-            base = other_base or ("/" if s.startswith("/") else s.split("/")[0])
-        out[proj] = _name_under(s, base)
+            bases[proj] = other_base or ("/" if s.startswith("/") else s.split("/")[0])
+        out[proj] = _name_under(s, bases[proj])
+    # The same name in two places, or a folder named like a catch-all group, is
+    # two groups: add where each one is. (Home shows as "~", so no user name.)
+    where = defaultdict(set)
+    for proj, (group, _) in out.items():
+        where[group].add(bases.get(proj))
+    for proj, base in bases.items():
+        group, child = out[proj]
+        if len(where[group]) > 1:
+            out[proj] = ("{} ({})".format(group, base), child)
     return out
 
 
