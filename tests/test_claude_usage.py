@@ -996,5 +996,48 @@ class ThirteenthReview(unittest.TestCase):
         self.assertAlmostEqual(data["windows"]["seven_day"]["current"], 20.0)
 
 
+class FourteenthReview(unittest.TestCase):
+    def test_reply_across_the_first_midnight_reaches_the_limit_periods(self):
+        tmp = tempfile.mkdtemp(prefix="cur-cross30-")
+        try:
+            first = datetime.now().astimezone().date() - timedelta(days=29)
+            midnight = datetime.combine(first, datetime.min.time()).astimezone()
+            path = os.path.join(tmp, "p", "s.jsonl")
+            os.makedirs(os.path.dirname(path))
+            with open(path, "w", encoding="utf-8") as fh:
+                for when, part in ((midnight - timedelta(seconds=1), "thinking"),
+                                   (midnight + timedelta(seconds=1), "text")):
+                    fh.write(json.dumps({
+                        "timestamp": when.astimezone(timezone.utc).isoformat()
+                        .replace("+00:00", "Z"),
+                        "message": {"id": "m1", "model": "claude-opus-5-5",
+                                    "content": [{"type": part}],
+                                    "usage": {"input_tokens": 0, "output_tokens": 1_000_000}}})
+                             + "\n")
+            data = cu.collect(tmp, 30)
+        finally:
+            shutil.rmtree(tmp)
+        self.assertEqual(data["responses"], 1)
+        self.assertAlmostEqual(data["windows"]["seven_day"]["peak"], 20.0)
+
+    def test_own_project_folder_is_this_computers(self):
+        home = os.path.realpath(tempfile.mkdtemp(prefix="cur-home7-"))
+        saved = cu.Path.home
+        saved_env = {k: os.environ.pop(k, None) for k in ENV_KEYS}
+        try:
+            proj = os.path.join(home, ".claude", "projects", "-x-app")
+            os.makedirs(proj)
+            cu.Path.home = staticmethod(lambda: cu.Path(home))
+            settings, local = cu.settings_for(proj)
+        finally:
+            cu.Path.home = saved
+            for k, v in saved_env.items():
+                if v is not None:
+                    os.environ[k] = v
+            shutil.rmtree(home)
+        self.assertTrue(local)
+        self.assertEqual(settings, os.path.join(home, ".claude.json"))
+
+
 if __name__ == "__main__":
     unittest.main()

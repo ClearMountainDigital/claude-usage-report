@@ -297,7 +297,9 @@ def settings_for(claude_dir=None):
         return own[0][1], True
     cd = os.path.realpath(claude_dir)
     for folder, settings in own:
-        if cd in (os.path.realpath(folder), os.path.realpath(os.path.join(folder, "projects"))):
+        projects = os.path.realpath(os.path.join(folder, "projects"))
+        # The config folder, its projects folder, or one project inside it.
+        if cd in (os.path.realpath(folder), projects) or cd.startswith(projects + os.sep):
             return settings, True
     conf = os.path.dirname(cd) if os.path.basename(cd) == "projects" else cd
     # A copied home folder keeps its settings beside .claude, as ~/.claude.json
@@ -791,14 +793,13 @@ def collect(claude_dir, days):
                     # Only the limit periods use replies from before the period. Their
                     # own set keeps a reply whose later lines fall inside the period
                     # from being taken for a copy there.
-                    if not (mid and key in limit_seen):
-                        if mid:
-                            limit_seen.add(key)
-                        if dt >= limit_from:
-                            # The 5-hour and 7-day periods reach back past a short --days.
-                            r = reply_price(msg, usage)
-                            if r is not None:
-                                events.append((dt, r[3]))
+                    if dt >= limit_from and not (mid and key in limit_seen):
+                        # The 5-hour and 7-day periods reach back past a short --days.
+                        r = reply_price(msg, usage)
+                        if r is not None:
+                            events.append((dt, r[3]))
+                            if mid:
+                                limit_seen.add(key)
                     continue
                 mid = msg.get("id")
                 key = (mid, usage.get("output_tokens"))
