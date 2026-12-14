@@ -190,5 +190,104 @@ class Page(unittest.TestCase):
         self.assertIn("/usage", self.html)
 
 
+def by_day_data(costs, end=None):
+    """A minimal data dict for analyse(): one cost per day, ending on `end`."""
+    end = end or datetime.now().astimezone().date()
+    days = [end - timedelta(days=len(costs) - 1 - i) for i in range(len(costs))]
+    by_day = {d: c for d, c in zip(days, costs) if c}
+    return {"by_day": by_day, "grand_cost": sum(costs)}
+
+
+class Analysis(unittest.TestCase):
+    def test_window_ends_today_not_on_the_last_busy_day(self):
+        # busy for 7 days, then quiet for the last 14
+        a = cu.analyse(by_day_data([10.0] * 7 + [0.0] * 14))
+        self.assertEqual(a["span"][-1], datetime.now().astimezone().date())
+        self.assertEqual(a["rate7"], 0.0)
+        self.assertEqual(a["idle"], 14)
+
+    def test_halves_compared_per_day(self):
+        # steady $10/day over an odd number of days is steady, not climbing
+        a = cu.analyse(by_day_data([10.0] * 3))
+        self.assertAlmostEqual(a["ratio"], 1.0)
+        title, _ = cu.verdict(a, {})
+        self.assertIn("steady", title)
+
+    def test_single_day(self):
+        a = cu.analyse(by_day_data([7.0]))
+        title, body = cu.verdict(a, {})
+        self.assertIn("One day", title)
+        self.assertNotIn("first 0 days", body)
+
+    def test_peak_compared_with_the_week_before_it(self):
+        costs = [10.0] * 9 + [200.0] + [5.0] * 10
+        a = cu.analyse(by_day_data(costs))
+        notes = cu.build_cadence(a)[5]
+        self.assertIn("20.0", notes)   # $200 against the $10 days before it
+
+
+class CacheSaving(unittest.TestCase):
+    def test_write_premium_is_subtracted(self):
+        tmp = tempfile.mkdtemp(prefix="cur-cache-")
+        try:
+            d = os.path.join(tmp, "p")
+            os.makedirs(d)
+            ts = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+            usage = {"input_tokens": 0, "output_tokens": 0,
+                     "cache_creation_input_tokens": 1_000_000,
+                     "cache_creation": {"ephemeral_1h_input_tokens": 1_000_000,
+                                        "ephemeral_5m_input_tokens": 0},
+                     "cache_read_input_tokens": 1_000_000}
+            with open(os.path.join(d, "s.jsonl"), "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"timestamp": ts, "message": {
+                    "id": "m1", "model": "claude-opus-5-5", "usage": usage}}) + "\n")
+            data = cu.collect(tmp, 30)
+        finally:
+            shutil.rmtree(tmp)
+        # read saves 4.00 - 0.20 = 3.80; the 1-hour write costs 8.00 - 4.00 = 4.00 extra
+        self.assertAlmostEqual(data["cache_saved"], 3.80 - 4.00)
+
+
+class Folders(unittest.TestCase):
+    def test_project_at_the_base_stays_in_the_tree(self):
+        paths = ["/x/Documents", "/x/Documents/Projects/a", "/x/Documents/Projects/b"]
+        self.assertEqual(cu.choose_base(paths), "/x/Documents")
+
+    def test_unresolved_windows_name_is_not_grouped_under_the_drive(self):
+        group, _ = cu.group_for((None, ""), "C--Users-me-app", None)
+        self.assertNotEqual(group, "C")
+
+
+class Plan(unittest.TestCase):
+    def detect(self, cfg):
+        home = tempfile.mkdtemp(prefix="cur-home-")
+        saved = cu.Path.home
+        try:
+            with open(os.path.join(home, ".claude.json"), "w", encoding="utf-8") as fh:
+                json.dump(cfg, fh)
+            cu.Path.home = staticmethod(lambda: cu.Path(home))
+            return cu.detect_plan()
+        finally:
+            cu.Path.home = saved
+            shutil.rmtree(home)
+
+    def test_any_subscription_billing_type(self):
+        plan = self.detect({"oauthAccount": {"billingType": "apple_subscription"}})
+        self.assertEqual(plan["kind"], "subscription")
+
+    def test_stale_limits_are_dropped(self):
+        now_ms = datetime.now(timezone.utc).timestamp() * 1000
+        past = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+        future = (datetime.now(timezone.utc) + timedelta(days=2)).isoformat()
+        fresh = self.detect({"cachedUsageUtilization": {"fetchedAtMs": now_ms, "utilization": {
+            "five_hour": {"utilization": 92, "resets_at": past},
+            "seven_day": {"utilization": 40, "resets_at": future}}}})
+        self.assertEqual([l["label"] for l in fresh["limits"]], ["7-day window"])
+        old = self.detect({"cachedUsageUtilization": {
+            "fetchedAtMs": now_ms - 3 * 86400 * 1000, "utilization": {
+                "five_hour": {"utilization": 92}, "seven_day": {"utilization": 40}}}})
+        self.assertEqual([l["label"] for l in old["limits"]], ["7-day window"])
+
+
 if __name__ == "__main__":
     unittest.main()

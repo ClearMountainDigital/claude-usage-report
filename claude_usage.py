@@ -264,6 +264,19 @@ PLAN_LABELS = {
 }
 
 
+def parse_reset(value):
+    """A limit's reset time as an aware UTC datetime, from ISO text or epoch s/ms."""
+    try:
+        if isinstance(value, (int, float)):
+            return datetime.fromtimestamp(value / 1000.0 if value > 1e11 else value, timezone.utc)
+        if isinstance(value, str) and value:
+            dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    except (ValueError, OverflowError, OSError):
+        pass
+    return None
+
+
 def detect_plan():
     """Best-effort ('kind', 'label', utilization dict) for the local install."""
     plan = {"kind": "unknown", "label": "Unknown billing", "limits": [],
@@ -279,6 +292,8 @@ def detect_plan():
     billing = ((cfg.get("oauthAccount") or {}).get("billingType") or "").lower()
     if billing in PLAN_LABELS:
         plan["kind"], plan["label"] = PLAN_LABELS[billing]
+    elif "subscription" in billing:
+        plan["kind"], plan["label"] = "subscription", "Claude subscription"
     elif billing:
         plan["kind"], plan["label"] = "other", billing.replace("_", " ").title()
     elif os.environ.get("ANTHROPIC_API_KEY"):
@@ -291,10 +306,18 @@ def detect_plan():
         plan["limits_age_h"] = max(0.0, (datetime.now(timezone.utc).timestamp()
                                          - fetched / 1000.0) / 3600.0)
     # Only the windows Claude Code actually populates; the rest are nulls.
-    for key, label in (("five_hour", "5-hour window"), ("seven_day", "7-day window"),
-                       ("seven_day_opus", "7-day Opus"), ("seven_day_sonnet", "7-day Sonnet")):
+    now = datetime.now(timezone.utc)
+    for key, label, hours in (("five_hour", "5-hour window", 5), ("seven_day", "7-day window", 168),
+                              ("seven_day_opus", "7-day Opus", 168),
+                              ("seven_day_sonnet", "7-day Sonnet", 168)):
         row = util.get(key)
         if not isinstance(row, dict):
+            continue
+        # A figure from before its window reset says nothing about today.
+        if plan["limits_age_h"] is not None and plan["limits_age_h"] >= hours:
+            continue
+        reset = parse_reset(row.get("resets_at"))
+        if reset is not None and reset <= now:
             continue
         pct = row.get("utilization")
         if not isinstance(pct, (int, float)):
@@ -363,11 +386,19 @@ def _walk(base, rest, depth=0):
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}-?")
 
 
+DRIVE_RE = re.compile(r"^([A-Za-z])--(.*)$")
+
+
 def resolve_project_path(encoded):
     """Best-effort (real path, unresolved tail) for a project dir name."""
-    rest = encoded[1:] if encoded.startswith("-") else encoded
-    path, left = _walk(os.sep, rest)
-    if path == os.sep:
+    drive = DRIVE_RE.match(encoded) if os.name == "nt" else None
+    if drive:
+        # C:\Users\me\app is stored as C--Users-me-app
+        root, rest = drive.group(1).upper() + ":" + os.sep, drive.group(2)
+    else:
+        root, rest = os.sep, (encoded[1:] if encoded.startswith("-") else encoded)
+    path, left = _walk(root, rest)
+    if path == root:
         return None, encoded
     return path, UUID_RE.sub("", left)
 
@@ -408,6 +439,8 @@ def choose_base(paths):
     except ValueError:
         return None
     while True:
+        if base in real:
+            return base         # going deeper would push this project out of the tree
         nxt = set()
         deeper = 0
         for p in real:
@@ -425,7 +458,8 @@ def group_for(resolved, encoded, base):
     """(group name, child name) for one project."""
     path, extra = resolved
     if path is None:
-        segs = [s for s in encoded.split("-") if s]
+        drive = DRIVE_RE.match(encoded)
+        segs = [s for s in (drive.group(2) if drive else encoded).split("-") if s]
         return (segs[0] if segs else encoded, "-".join(segs[1:]) or encoded)
     if _is_scratch(path):
         # The tail below a temp session dir is the only part worth naming.
@@ -588,9 +622,12 @@ def collect(claude_dir, days):
                     tt_tokens[k] += v
                     tt_cost[k] += parts[k]
                 bucket["cost"] += cost
-                # What the cache reads would have cost at this reply's full input price.
-                p_in, _, _, p_rd, _ = request_prices(model, priced, speed, geo)
-                cache_saved += priced["cache_read"] * (p_in - p_rd) / 1e6
+                # Net effect of caching on this reply: reads cost less than fresh
+                # input, writes cost more (1.25x or 2x). Without the cache, both
+                # would have been plain input.
+                p_in, p_w5, p_w1, p_rd, _ = request_prices(model, priced, speed, geo)
+                cache_saved += (priced["cache_read"] * (p_in - p_rd)
+                                - w5m * (p_w5 - p_in) - w1h * (p_w1 - p_in)) / 1e6
 
                 local = dt.astimezone()
                 d = local.date()
@@ -700,7 +737,9 @@ def collect(claude_dir, days):
 def analyse(data):
     """Everything the page needs that isn't a raw sum."""
     active = sorted(data["by_day"])
-    first, last = active[0], active[-1]
+    # End on today, not the last busy day: quiet days at the end are part of the
+    # trailing rate, the pace and the idle count.
+    first, last = active[0], max(active[-1], datetime.now().astimezone().date())
     span = [first + timedelta(days=i) for i in range((last - first).days + 1)]
     daily = [data["by_day"].get(d, 0.0) for d in span]
 
@@ -717,6 +756,8 @@ def analyse(data):
 
     half = n // 2
     first_half, last_half = sum(daily[:half]), sum(daily[half:])
+    # Compare cost per day: with an odd day count the back half is one day longer.
+    ratio = safe_div(safe_div(last_half, n - half), safe_div(first_half, half), 0.0)
 
     return {
         "span": span,
@@ -733,7 +774,7 @@ def analyse(data):
         "first_half": first_half,
         "last_half": last_half,
         "half": half,
-        "ratio": safe_div(last_half, first_half, 0.0),
+        "ratio": ratio,
     }
 
 
@@ -742,14 +783,18 @@ def verdict(a, data):
     ratio, first_half, last_half = a["ratio"], a["first_half"], a["last_half"]
     early, late = a["half"], n - a["half"]
 
+    if n < 2:
+        return ("One day of activity so far.",
+                "{} on {}. Run the report again after a few more days to see a trend."
+                .format(fmt_cost(a["max_day"]), fmt_day(a["peak_date"])))
     if first_half <= 0:
         title = "All of this window's spend landed in its second half."
     elif ratio >= 2:
         title = "Spend more than doubled in the second half of this window."
     elif ratio >= 1.25:
-        title = "Spend is climbing — the back half cost {} the front.".format(fmt_mult(ratio))
+        title = "Spend is climbing — the back half cost {} the front per day.".format(fmt_mult(ratio))
     elif ratio <= 0.6:
-        title = "Spend is cooling — the back half cost {} the front.".format(fmt_mult(ratio))
+        title = "Spend is cooling — the back half cost {} the front per day.".format(fmt_mult(ratio))
     elif ratio <= 0.8:
         title = "Spend eased off in the second half of this window."
     else:
@@ -760,7 +805,7 @@ def verdict(a, data):
     body = ("The first {} days cost {}. The last {} cost {}{}, with the single most "
             "expensive day, {} on {}, landing {}. {}").format(
         early, fmt_cost(first_half), late, fmt_cost(last_half),
-        " — {} as much".format(fmt_mult(ratio)) if first_half > 0 else "",
+        " — {} as much per day".format(fmt_mult(ratio)) if first_half > 0 else "",
         fmt_cost(a["max_day"]), fmt_day(a["peak_date"]),
         "last" if a["peak_i"] >= n - max(2, n // 3) else "mid-window", tail)
     return title, body
@@ -1117,7 +1162,9 @@ def build_kpis(a, data, context_tax, cache_pct):
          "var(--accent)", True),
         ("Monthly pace", fmt_cost0(a["pace"]), "at the trailing 7-day rate", "var(--heading)", False),
         ("Saved by caching", fmt_cost0(data["cache_saved"]),
-         "{} off list — the cache is working".format(fmt_pct(cache_pct)), "var(--pos)", False),
+         ("{} off list — the cache is working".format(fmt_pct(cache_pct))
+          if data["cache_saved"] > 0 else "cache writes cost more than the reads saved"),
+         "var(--pos)" if data["cache_saved"] > 0 else "var(--neg)", False),
         ("Context tax", fmt_pct(context_tax), "of spend is re-reading context", "var(--neg)", False),
     ]
     return "\n".join(
@@ -1162,13 +1209,17 @@ def build_cadence(a):
     ticks = "\n".join("<div>{}</div>".format(fmt_cost0(max_day * f))
                       for f in (1, 0.75, 0.5, 0.25, 0))
 
-    prior = a["trail"][-2] if len(a["trail"]) > 1 else a["trail"][-1]
+    before = daily[max(0, a["peak_i"] - 7):a["peak_i"]]
+    prior = safe_div(sum(before), len(before))
     notes = [
         "{} of {} days had no sessions at all — the average per active day is {}.".format(
             a["idle"], n, fmt_cost(safe_div(a["mean"] * n, a["active_days"]))),
-        "Peak day {} is {} the window mean and {} the prior 7-day average.".format(
-            fmt_cost(a["max_day"]), fmt_mult(safe_div(a["max_day"], a["mean"], 0)),
-            fmt_mult(safe_div(a["max_day"], prior, 0))),
+        ("Peak day {} is {} the window mean and {} the average of the 7 days before "
+         "it.".format(fmt_cost(a["max_day"]), fmt_mult(safe_div(a["max_day"], a["mean"], 0)),
+                      fmt_mult(safe_div(a["max_day"], prior, 0)))
+         if prior > 0 else
+         "Peak day {} is {} the window mean, with no spend in the days before it.".format(
+             fmt_cost(a["max_day"]), fmt_mult(safe_div(a["max_day"], a["mean"], 0)))),
         "Trailing mean moved from {} to {} across the window.".format(
             fmt_cost0(a["trail"][min(a["half"], n - 1)]), fmt_cost0(a["rate7"])),
     ]
