@@ -45,14 +45,14 @@ PROJECTS = {
 
 # project -> [(model, weight)]. Weights drive how often each model is picked.
 MODEL_MIX = {
-    "acme-web": [("claude-opus-5", 6), ("claude-sonnet-5", 3)],
-    "acme-api": [("claude-opus-5", 5), ("claude-opus-4-8", 3), ("claude-sonnet-5", 2)],
-    "acme-infra": [("claude-opus-4-8", 4), ("claude-sonnet-5", 3)],
-    "pipeline": [("claude-opus-5", 4), ("claude-sonnet-5", 4)],
-    "pipeline-dbt": [("claude-sonnet-5", 5), ("claude-haiku-4-5", 2)],
-    "mobile": [("claude-sonnet-5", 5), ("claude-opus-4-8", 2)],
-    "tools": [("claude-opus-4-8", 3), ("claude-haiku-4-5", 2)],
-    "docs-site": [("claude-haiku-4-5", 4), ("claude-sonnet-5", 1)],
+    "acme-web": [("claude-opus-5-5", 6), ("claude-sonnet-5-5", 3)],
+    "acme-api": [("claude-opus-5-5", 5), ("claude-fable-5-2", 2), ("claude-sonnet-5-5", 2)],
+    "acme-infra": [("claude-opus-5-5", 4), ("claude-sonnet-5-5", 3)],
+    "pipeline": [("claude-opus-5-5", 4), ("claude-sonnet-5-5", 4)],
+    "pipeline-dbt": [("claude-sonnet-5-5", 5), ("claude-haiku-5-5", 2)],
+    "mobile": [("claude-sonnet-5-5", 5), ("claude-fable-5-2", 1)],
+    "tools": [("claude-opus-5-5", 3), ("claude-haiku-5-5", 2)],
+    "docs-site": [("claude-haiku-5-5", 4), ("claude-sonnet-5-5", 1)],
 }
 
 PROJECT_WEIGHT = {                      # how much of the fleet each project gets
@@ -84,7 +84,7 @@ def session_lines(rng, project, start, index):
     model = pick(rng, MODEL_MIX[project])
     # Later weeks drift toward the pricier tier, so the drift chart has a story.
     if rng.random() < 0.35 and start.date() > (datetime.now(timezone.utc) - timedelta(days=12)).date():
-        model = pick(rng, [(m, w) for m, w in MODEL_MIX[project] if m.startswith("claude-opus")]
+        model = pick(rng, [(m, w) for m, w in MODEL_MIX[project] if m.startswith(("claude-opus", "claude-fable"))]
                      or MODEL_MIX[project])
     effort = pick(rng, [("medium", 6), ("high", 3), ("low", 2)])
     ctx = rng.randint(18_000, 34_000)   # tokens already in the window at turn 1
@@ -94,13 +94,20 @@ def session_lines(rng, project, start, index):
         out = rng.randint(400, 3_400)
         new_input = rng.randint(300, 2_600)
         # Each turn writes the new material into cache and re-reads everything.
+        # Claude Code writes both cache lifetimes; most of it is the 1-hour kind.
+        written = new_input + out // 2
+        w1h = int(written * rng.uniform(0.6, 0.9))
         usage = {
             "input_tokens": rng.randint(4, 60),
             "output_tokens": out,
-            "cache_creation_input_tokens": new_input + out // 2,
+            "cache_creation_input_tokens": written,
+            "cache_creation": {"ephemeral_1h_input_tokens": w1h,
+                               "ephemeral_5m_input_tokens": written - w1h},
             "cache_read_input_tokens": ctx,
             "speed": "standard",
         }
+        if rng.random() < 0.03:
+            usage["server_tool_use"] = {"web_search_requests": rng.randint(1, 4)}
         ctx += new_input + out
         lines.append({
             "timestamp": ts.astimezone(timezone.utc).isoformat().replace("+00:00", "Z"),
@@ -185,8 +192,9 @@ def main():
 
     # A third shot framing section 07 on its own: masthead and KPI strip stay
     # (they anchor the numbers the findings cite), the narrative sections go.
-    ONLY_REVIEW = ("<style>footer,.plan,.note,section:not(:has(.finds))"
-                   "{display:none}section:has(.finds){padding-top:8px}</style>")
+    ONLY_REVIEW = ("<style>footer,.plan,.alert,section:not(:has(.finds)):not(:has(.kpis)),"
+                   "section:has(.kpis)>.eyebrow,.headline{display:none}"
+                   ".kpis{margin-top:0}section{padding-top:24px}</style>")
 
     # Headless Chrome inherits the OS appearance, so pin each variant by
     # pre-checking the theme radio the page already ships.
@@ -208,7 +216,8 @@ def main():
             continue
         out = os.path.join(HERE, shot)
         subprocess.run(
-            [CHROME, "--headless", "--disable-gpu", "--force-device-scale-factor=2",
+            [CHROME, "--headless=new", "--disable-gpu", "--hide-scrollbars",
+             "--force-device-scale-factor=2",
              "--window-size=1120,{}".format(height), "--screenshot=" + out,
              "file://" + path],
             check=True, capture_output=True)
