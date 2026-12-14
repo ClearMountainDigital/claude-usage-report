@@ -138,7 +138,7 @@ class Page(unittest.TestCase):
         cls.tmp = tempfile.mkdtemp(prefix="cur-test-")
         cls.replies = write_logs(cls.tmp)
         cls.saved = (cu.detect_plan, cu.group_for, cu.resolve_project_path)
-        cu.detect_plan = lambda: {"kind": "subscription", "label": "Claude subscription",
+        cu.detect_plan = lambda *a: {"kind": "subscription", "label": "Claude subscription",
                                   "limits": [], "limits_age_h": None, "extra_usage": None}
         cu.group_for = lambda resolved, encoded, base, home_base=None: ("Group " + encoded, encoded)
         cu.resolve_project_path = lambda encoded: (None, encoded)
@@ -498,10 +498,10 @@ def write_replies(path, rows):
             obj = {"timestamp": (now - timedelta(minutes=len(rows) - i)).isoformat()
                    .replace("+00:00", "Z"),
                    "sessionId": sid, "isSidechain": agent is not None,
-                   "message": {"id": "{}-{}-{}".format(sid, agent, i),
+                   "message": {"id": "{}-{}-{}-{}".format(path, sid, agent, i),
                                "model": "claude-opus-5-5",
                                "usage": {"input_tokens": 1, "output_tokens": 1}}}
-            if agent:
+            if agent and agent is not True:     # True: a subagent reply with no id
                 obj["agentId"] = agent
             fh.write(json.dumps(obj) + "\n")
 
@@ -545,6 +545,88 @@ class SixthReview(unittest.TestCase):
         self.assertEqual(groups["/zzroot/zzuser/Documents/A"], "Documents")
         self.assertEqual(groups["/zzroot/zzuser/code/C"], "code")
         self.assertNotIn("zzuser", "".join(groups.values()))
+
+
+class SeventhReview(unittest.TestCase):
+    def test_old_user_name_is_hidden(self):
+        saved = cu.Path.home
+        try:
+            cu.Path.home = staticmethod(lambda: cu.Path("/zzroot/zznewname"))
+            enc = "-zzroot-zzoldname-Documents-app"
+            partial = cu.group_for(("/zzroot", "zzoldname-Documents-app"), enc, "/zzroot")
+            gone = cu.group_for((None, enc), enc, "/zzroot")
+        finally:
+            cu.Path.home = saved
+        self.assertNotIn("zzoldname", "".join(partial + gone))
+        self.assertIn("app", "".join(partial))
+
+    def test_short_period_has_no_week_on_week_change(self):
+        last = datetime(2026, 12, 13).date()
+        span = [last - timedelta(days=9 - i) for i in range(10)]
+        by_day = {d: 10.0 for d in span}
+        self.assertEqual(cu.week_change(by_day, span, span[0]), None)
+        span = [last - timedelta(days=20 - i) for i in range(21)]
+        by_day = {d: 10.0 for d in span}
+        self.assertEqual(cu.week_change(by_day, span, span[0]), 0.0)
+
+    def test_first_week_label_starts_at_the_period(self):
+        # Sunday Nov 9 week, period starts Friday Nov 13
+        label = cu.week_label(datetime(2026, 11, 9).date(), datetime(2026, 11, 13).date(),
+                              datetime(2026, 12, 13).date())
+        self.assertTrue(label.startswith("Nov 13"), label)
+
+    def test_old_subagents_without_ids_count_their_own_depth(self):
+        tmp = tempfile.mkdtemp(prefix="cur-oldagents-")
+        try:
+            rows = []
+            for _ in range(6):
+                rows += [("s1", None)] * 2 + [("s1", True)] * 10
+            write_replies(os.path.join(tmp, "p", "s1.jsonl"), rows)
+            data = cu.collect(tmp, 7)
+        finally:
+            shutil.rmtree(tmp)
+        deep = sum(b["n"] for band, b in data["turn_bands"].items() if band[0] > 25)
+        self.assertEqual(deep, 0)
+
+    def test_claude_dir_above_projects(self):
+        tmp = tempfile.mkdtemp(prefix="cur-above-")
+        try:
+            for name in ("-a-one", "-a-two"):
+                write_replies(os.path.join(tmp, "projects", name, "s.jsonl"), [("s", None)])
+            saved = cu.resolve_project_path
+            cu.resolve_project_path = lambda encoded: (None, encoded)
+            try:
+                data = cu.collect(tmp, 7)
+            finally:
+                cu.resolve_project_path = saved
+        finally:
+            shutil.rmtree(tmp)
+        self.assertEqual(len(data["projects"]), 2)
+
+    def test_plan_comes_from_the_config_folder(self):
+        home = tempfile.mkdtemp(prefix="cur-home2-")
+        conf = tempfile.mkdtemp(prefix="cur-conf-")
+        saved_home, saved_env = cu.Path.home, os.environ.get("CLAUDE_CONFIG_DIR")
+        try:
+            with open(os.path.join(home, ".claude.json"), "w", encoding="utf-8") as fh:
+                json.dump({"oauthAccount": {"billingType": "stripe_subscription"}}, fh)
+            with open(os.path.join(conf, ".claude.json"), "w", encoding="utf-8") as fh:
+                json.dump({"oauthAccount": {"billingType": "zz_other_billing"}}, fh)
+            cu.Path.home = staticmethod(lambda: cu.Path(home))
+            os.environ["CLAUDE_CONFIG_DIR"] = conf
+            from_env = cu.detect_plan()
+            del os.environ["CLAUDE_CONFIG_DIR"]
+            from_logs = cu.detect_plan(os.path.join(conf, "projects"))
+        finally:
+            cu.Path.home = saved_home
+            if saved_env is None:
+                os.environ.pop("CLAUDE_CONFIG_DIR", None)
+            else:
+                os.environ["CLAUDE_CONFIG_DIR"] = saved_env
+            shutil.rmtree(home)
+            shutil.rmtree(conf)
+        self.assertEqual(from_env["kind"], "other")
+        self.assertEqual(from_logs["kind"], "other")
 
 
 if __name__ == "__main__":

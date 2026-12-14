@@ -149,7 +149,7 @@ def fabricate(root, rng):
                     fh.write(json.dumps(obj) + "\n")
 
 
-def fake_plan():
+def fake_plan(*_):
     """A plausible subscription so the banner renders without touching your config."""
     return {
         "kind": "subscription",

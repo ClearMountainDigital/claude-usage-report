@@ -277,12 +277,28 @@ def parse_reset(value):
     return None
 
 
-def detect_plan():
-    """Best-effort ('kind', 'label', utilization dict) for the local install."""
+def config_files(claude_dir=None):
+    """Where Claude Code's settings file can be, best match first."""
+    out = []
+    if claude_dir:
+        # Beside the projects folder the logs came from ($CLAUDE_CONFIG_DIR/.claude.json)
+        out.append(os.path.join(os.path.dirname(os.path.abspath(claude_dir)), ".claude.json"))
+    if os.environ.get("CLAUDE_CONFIG_DIR"):
+        out.append(os.path.join(os.path.expanduser(os.environ["CLAUDE_CONFIG_DIR"]),
+                                ".claude.json"))
+    out.append(os.path.join(str(Path.home()), ".claude.json"))
+    return out
+
+
+def detect_plan(claude_dir=None):
+    """Best-effort ('kind', 'label', utilization dict) for the account the logs came from."""
     plan = {"kind": "unknown", "label": "Billing unknown", "limits": [],
             "limits_age_h": None, "extra_usage": None}
     try:
-        with open(os.path.join(str(Path.home()), ".claude.json"), encoding="utf-8") as fh:
+        found = next((p for p in config_files(claude_dir) if os.path.isfile(p)), None)
+        if found is None:
+            raise OSError("no settings file")
+        with open(found, encoding="utf-8") as fh:
             cfg = json.load(fh)
     except (OSError, ValueError):
         if os.environ.get("ANTHROPIC_API_KEY"):
@@ -472,6 +488,17 @@ def home_base_for(paths):
     return choose_base(inside) if len(inside) >= 2 else None
 
 
+def _home_parents():
+    """Folders that hold home folders, such as /Users or /home."""
+    return {os.path.dirname(h) for h in _homes()}
+
+
+def _drop_old_home(encoded_rest):
+    """Drop the first name (an old user name) from an unmatched rest of a path."""
+    tail = encoded_rest.split("-", 1)[1] if "-" in encoded_rest else ""
+    return "-".join(s for s in tail.split("-") if s) or "~"
+
+
 def _homes():
     """The home folder as written and as stored on disk (they differ through a link)."""
     home = str(Path.home())
@@ -487,6 +514,10 @@ def _folder_name(path):
 def group_for(resolved, encoded, base, home_base=None):
     """(group name, child name) for one project."""
     path, extra = resolved
+    if path is not None and extra and path in _home_parents():
+        # A home folder that no longer exists (a renamed account, or logs copied
+        # from another computer): the rest starts with that old user name.
+        return ("Old home folders", _drop_old_home(extra))
     if path is not None and extra:
         # The folder search stopped above the home folder: the unmatched rest
         # starts with the user name. Treat it as a path inside home instead.
@@ -504,6 +535,11 @@ def group_for(resolved, encoded, base, home_base=None):
             if encoded == home or encoded.startswith(home + "-"):
                 encoded = encoded[len(home):].lstrip("-") or "~"
                 break
+        else:
+            for parent in _home_parents():
+                enc = _encode(parent)
+                if parent != os.sep and encoded.startswith(enc + "-"):
+                    return ("Old home folders", _drop_old_home(encoded[len(enc) + 1:]))
         drive = DRIVE_RE.match(encoded)
         segs = [s for s in (drive.group(2) if drive else encoded).split("-") if s]
         return (segs[0] if segs else encoded, "-".join(segs[1:]) or encoded)
@@ -572,12 +608,16 @@ def week_start(d):
     return d - timedelta(days=(d.weekday() + 1) % 7)
 
 
-def reply_lane(proj, sid, obj):
-    """The conversation a reply belongs to: the main session, or one subagent in it."""
+def reply_lane(proj, sid, obj, run=0):
+    """The conversation a reply belongs to: the main session, or one subagent in it.
+
+    Older logs have no agentId: there, each unbroken run of subagent lines in the
+    file is taken as one subagent.
+    """
     if not obj.get("isSidechain"):
         return (proj, sid, None)
     agent = obj.get("agentId")
-    return (proj, sid, agent if isinstance(agent, str) and agent else "subagent")
+    return (proj, sid, agent if isinstance(agent, str) and agent else "run{}".format(run))
 
 
 def collect(claude_dir, days):
@@ -615,22 +655,31 @@ def collect(claude_dir, days):
 
     for f in files:
         # <project>/<session>.jsonl, or <project>/<session>/subagents/<agent>.jsonl
-        rel = os.path.relpath(f, claude_dir)
-        proj = rel.split(os.sep, 1)[0] if os.sep in rel else os.path.basename(claude_dir)
+        parts = os.path.relpath(f, claude_dir).split(os.sep)
+        # --claude-dir may point above the projects folder (~/.claude, or a backup of it).
+        if "projects" in parts[:-2]:
+            parts = parts[parts.index("projects") + 1:]
+        proj = parts[0] if len(parts) > 1 else os.path.basename(claude_dir)
         # Subagent logs sit in <project>/<session>/subagents/: they belong to that session.
-        parts = rel.split(os.sep)
         top = parts[1] if len(parts) > 1 else parts[0]
         file_sid = top[:-len(".jsonl")] if top.endswith(".jsonl") else top
         try:
             fh = open(f, encoding="utf-8", errors="replace")
         except OSError:
             continue
+        run = [0, False]    # subagent runs in this file, and whether the last line was one
         with fh:
             for line in fh:
                 try:
                     obj = json.loads(line)
                 except (json.JSONDecodeError, ValueError):
                     continue
+                if not isinstance(obj, dict):
+                    continue
+                side = bool(obj.get("isSidechain"))
+                if side and not run[1]:
+                    run[0] += 1     # a new subagent run starts here
+                run[1] = side
                 msg = obj.get("message") or {}
                 usage = msg.get("usage")
                 if not usage:
@@ -652,7 +701,7 @@ def collect(claude_dir, days):
                             seen.add(key)
                         old_sid = obj.get("sessionId")
                         old_sid = old_sid if isinstance(old_sid, str) and old_sid else file_sid
-                        earlier_turns[reply_lane(proj, old_sid, obj)] += 1
+                        earlier_turns[reply_lane(proj, old_sid, obj, run[0])] += 1
                     continue
                 mid = msg.get("id")
                 key = (mid, usage.get("output_tokens"))
@@ -732,7 +781,7 @@ def collect(claude_dir, days):
                 ctx = toks["cache_read"] + toks["cache_write"] + toks["input"]
                 # Depth within its own conversation: older logs keep subagent
                 # replies in the main session's file.
-                lane = reply_lane(proj, sid, obj)
+                lane = reply_lane(proj, sid, obj, run[0])
                 lane_turns[lane] += 1
                 n = earlier_turns[lane] + lane_turns[lane]
                 for band in TURN_BANDS:
@@ -749,7 +798,9 @@ def collect(claude_dir, days):
     # ---- resolve project dirs to real paths, then fold into a folder tree ----
     encoded_names = list(proj_model)
     resolved = {p: resolve_project_path(p) for p in encoded_names}
-    real_paths = [v[0] for v in resolved.values() if v[0] and not _is_scratch(v[0])]
+    # Partial matches that stopped at /Users or /home would pull the base up there.
+    real_paths = [v[0] for v in resolved.values() if v[0] and not _is_scratch(v[0])
+                  and not (v[1] and v[0] in _home_parents())]
     base = choose_base(real_paths)
     home_base = home_base_for(real_paths)
 
@@ -805,6 +856,8 @@ def collect(claude_dir, days):
         "web_searches": web_searches,
         "windows": limit_windows(events),
         "days": days,
+        "since": (cutoff.astimezone() + timedelta(days=1)).date(),
+        "claude_dir": claude_dir,
         "web_search_cost": web_search_cost,
         "grand_cost": grand_cost,
         "grand_tokens": grand_tok,
@@ -1464,6 +1517,22 @@ def spark_buckets(span):
     return [span[i * n // k:(i + 1) * n // k] for i in range(k)]
 
 
+def week_change(by_day, span, since):
+    """Percent change of the last 7 days on the 7 before them.
+
+    None when the period doesn't cover both weeks or both are empty; infinity
+    when only the last week has use.
+    """
+    last = span[-1]
+    if since > last - timedelta(days=13):
+        return None
+    now = sum(by_day.get(last - timedelta(days=i), 0.0) for i in range(7))
+    prev = sum(by_day.get(last - timedelta(days=i), 0.0) for i in range(7, 14))
+    if prev <= 0:
+        return float("inf") if now > 0 else None
+    return (now / prev - 1) * 100
+
+
 def build_groups(data, a, mcolor):
     """Section 05 — projects folded into the folder tree they came from."""
     span, grand = a["span"], data["grand_cost"]
@@ -1479,9 +1548,7 @@ def build_groups(data, a, mcolor):
             g["by_day"][d] += c
 
     buckets = spark_buckets(span)
-    last = span[-1]
-    wk_now = [d for d in span if d > last - timedelta(days=7)]
-    wk_prev = [d for d in span if last - timedelta(days=14) < d <= last - timedelta(days=7)]
+    since = data.get("since", span[0])
 
     out = []
     for name, g in sorted(groups.items(), key=lambda kv: -kv[1]["cost"]):
@@ -1501,12 +1568,10 @@ def build_groups(data, a, mcolor):
                 o="{:.2f}".format(0.35 + 0.65 * (v / vmax)) if v > 0 else "0.3")
             for v in vals)
 
-        now = sum(g["by_day"].get(d, 0.0) for d in wk_now)
-        prev = sum(g["by_day"].get(d, 0.0) for d in wk_prev)
-        if prev <= 0:
-            delta, dcolor = ("new" if now > 0 else "—"), "var(--subtle)"
+        pct = week_change(g["by_day"], span, since)
+        if pct is None or pct == float("inf"):
+            delta, dcolor = ("new" if pct else "—"), "var(--subtle)"
         else:
-            pct = (now / prev - 1) * 100
             delta = "{}{:.0f}%".format("+" if pct > 0 else "", pct)
             dcolor = "var(--neg)" if pct > 0 else "var(--pos)"
 
@@ -1598,6 +1663,14 @@ def build_heat(data):
     return "\n".join(rows), scale, ticks, note
 
 
+def week_label(week, since, last_day):
+    """A week's dates, cut to the part inside the period."""
+    start = max(week, since)
+    end = min(week + timedelta(days=6), last_day)
+    return ("{} – {}".format(fmt_day(start), end.day) if start.month == end.month
+            else "{} – {}".format(fmt_day(start), fmt_day(end)))
+
+
 def build_drift(data, order, mcolor, last_day):
     weeks = sorted(data["week_model"])[-6:]
     rows = []
@@ -1607,9 +1680,7 @@ def build_drift(data, order, mcolor, last_day):
         total = sum(by_model.values())
         if total <= 0:
             continue
-        end = min(w + timedelta(days=6), last_day)  # don't label past the window
-        label = ("{} – {}".format(fmt_day(w), end.day) if w.month == end.month
-                 else "{} – {}".format(fmt_day(w), fmt_day(end)))
+        label = week_label(w, data.get("since", w), last_day)
         segs = []
         for m in order:
             c = by_model.get(m, 0.0)
@@ -2394,7 +2465,7 @@ def build_html(data, days):
     heat_rows, heat_scale, hour_ticks, heat_note = build_heat(data)
     drift_rows, drift_legend = build_drift(data, order, mcolor, a["span"][-1])
 
-    plan = detect_plan()
+    plan = detect_plan(data.get("claude_dir"))
     group_costs = defaultdict(float)
     for p in data["projects"]:
         group_costs[p["group"]] += p["cost"]
@@ -2468,7 +2539,9 @@ def build_html(data, days):
 def main():
     ap = argparse.ArgumentParser(description="Make a usage and cost report from your Claude Code logs.")
     ap.add_argument("--days", type=int, default=30, help="how many days back to look (default 30)")
-    ap.add_argument("--claude-dir", default=os.path.join(str(Path.home()), ".claude", "projects"),
+    ap.add_argument("--claude-dir", default=os.path.join(
+        os.path.expanduser(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join("~", ".claude")),
+        "projects"),
                     help="the folder where Claude Code keeps its logs")
     ap.add_argument("--out", default="claude-usage-report.html", help="where to save the report")
     ap.add_argument("--no-open", action="store_true", help="don't open the report in a browser")
