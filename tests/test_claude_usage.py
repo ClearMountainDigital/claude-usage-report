@@ -1186,5 +1186,26 @@ class NineteenthReview(unittest.TestCase):
         self.assertGreaterEqual(data["since"], cu.date(1970, 1, 2))
 
 
+class TwentiethReview(unittest.TestCase):
+    def test_first_day_of_use_shows_today(self):
+        tmp = tempfile.mkdtemp(prefix="cur-first-")
+        try:
+            path = os.path.join(tmp, "p", "s.jsonl")
+            os.makedirs(os.path.dirname(path))
+            now = datetime.now(timezone.utc)
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({
+                    "timestamp": now.isoformat().replace("+00:00", "Z"),
+                    "message": {"id": "m1", "model": "claude-opus-5-5",
+                                "usage": {"input_tokens": 0, "output_tokens": 1_000_000}}})
+                         + "\n")
+            data = cu.load(tmp, 30)
+        finally:
+            shutil.rmtree(tmp)
+        self.assertIsNotNone(data)
+        self.assertTrue(data["include_today"])
+        self.assertAlmostEqual(data["grand_cost"], 20.0)
+
+
 if __name__ == "__main__":
     unittest.main()

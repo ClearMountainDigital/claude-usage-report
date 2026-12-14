@@ -120,7 +120,7 @@ No pip packages, no `jq`, no Node.
 
 | Option | Normally | What it does |
 |---|---|---|
-| `--days N` | `30` | How many finished days to look back. The period ends with yesterday: today isn't over, so it counts only in the 5-hour and 7-day limit figures. On your first day of use, the report shows today so far |
+| `--days N` | `30` | How many finished days to look back. The period ends with yesterday: today isn't over, so it counts only in the 5-hour and 7-day limit figures. When only today has use (your first day, say), the report shows today so far |
 | `--out PATH` | `./claude-usage-report.html` | Where to save the report |
 | `--no-open` | off | Don't open the report in a browser |
 | `--claude-dir PATH` | `~/.claude/projects` (or `projects` in `CLAUDE_CONFIG_DIR`) | Use this if Claude Code keeps its logs somewhere else. `~/.claude` works too |

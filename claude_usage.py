@@ -703,11 +703,19 @@ def local_midnight(day):
     return datetime.combine(day, datetime.min.time()).astimezone().astimezone(timezone.utc)
 
 
+def load(claude_dir, days):
+    """The period's data, or today so far when only today has use."""
+    data = collect(claude_dir, days)
+    if data is None or not data["projects"]:
+        data = collect(claude_dir, days, include_today=True)
+    return data
+
+
 def collect(claude_dir, days, include_today=False):
     # The period is whole finished days, ending with yesterday: today isn't over,
     # so its use would look like a drop in every daily figure. Today's replies
     # still count in the 5-hour and 7-day limit figures, which are about now.
-    # include_today is for the first day of use, when no day has finished.
+    # include_today is for when only today has use (the first day, say).
     today = datetime.now().astimezone().date()
     last_day = today if include_today else today - timedelta(days=1)
     # Windows can't work with local times before 1970.
@@ -2614,8 +2622,8 @@ def build_html(data, days):
             ("We looked back {} days. The chart starts on the first day you used Claude Code "
              "and ends yesterday. Today isn't over, so it counts only in the 5-hour and "
              "7-day limit figures.".format(days) if not data.get("include_today") else
-             "You first used Claude Code today, so this report shows today so far. "
-             "Run it again tomorrow for whole days."),
+             "There was no use in the last {} finished days, so this report shows "
+             "today so far. Run it again tomorrow for whole days.".format(days)),
             "{:,} web searches at $10 per 1,000: {}.".format(
                 data["web_searches"], fmt_cost(data["web_search_cost"])),
             "We read your billing type and limit percentages from Claude Code's settings file. "
@@ -2690,10 +2698,7 @@ def main():
                  "If Claude Code keeps them somewhere else, add --claude-dir.".format(claude_dir))
 
     print("Reading Claude Code logs in {} (last {} days)...".format(claude_dir, args.days))
-    data = collect(claude_dir, args.days)
-    if data is not None and not data["projects"]:
-        # No finished day yet: show today so far.
-        data = collect(claude_dir, args.days, include_today=True)
+    data = load(claude_dir, args.days)
     if data is None or not data["projects"]:
         sys.exit("We didn't find any use in the last {} days.".format(args.days))
 
