@@ -449,5 +449,46 @@ class FourthReview(unittest.TestCase):
         self.assertNotIn("zzusername", group + child)
 
 
+class FifthReview(unittest.TestCase):
+    def test_caching_card_and_advice_agree(self):
+        # $5 saved on $50 of cached tokens is only 10% off: the advice warns,
+        # so the card must not say caching is doing its job.
+        data = {"tt_tokens": {"cache_write": 1_000_000, "cache_read": 200_000},
+                "cache_saved": 5.0, "cache_plain": 50.0, "grand_cost": 500.0}
+        self.assertEqual(cu.check_cache(data, {}, {}).severity, "medium")
+        a = {"daily": [1.0] * 10, "mean": 50.0, "pace": 1500.0}
+        kpis = cu.build_kpis(a, data, 50.0, cu.cache_share(data))
+        self.assertNotIn("doing its job", kpis)
+
+    def test_subagent_replies_do_not_deepen_the_main_session(self):
+        tmp = tempfile.mkdtemp(prefix="cur-lanes-")
+        try:
+            d = os.path.join(tmp, "p")
+            os.makedirs(d)
+            now = datetime.now(timezone.utc)
+            rows = [False] * 10 + [True] * 40 + [False]
+            with open(os.path.join(d, "s.jsonl"), "w", encoding="utf-8") as fh:
+                for i, side in enumerate(rows):
+                    when = now - timedelta(minutes=len(rows) - i)
+                    fh.write(json.dumps({
+                        "timestamp": when.isoformat().replace("+00:00", "Z"),
+                        "isSidechain": side,
+                        "message": {"id": "m{}".format(i), "model": "claude-opus-5-5",
+                                    "usage": {"input_tokens": 1, "output_tokens": 1}}}) + "\n")
+            data = cu.collect(tmp, 7)
+        finally:
+            shutil.rmtree(tmp)
+        # The main session has 11 replies and the subagent 40: none is past the 40th.
+        deep = sum(b["n"] for band, b in data["turn_bands"].items() if band[0] > 40)
+        self.assertEqual(deep, 0)
+
+    def test_odd_settings_file_does_not_stop_the_report(self):
+        plan = Plan.detect(None, {"oauthAccount": {"billingType": 1},
+                                  "cachedUsageUtilization": {"utilization": []}})
+        self.assertEqual(plan["limits"], [])
+        plan = Plan.detect(None, [1, 2, 3])
+        self.assertEqual(plan["kind"], "unknown")
+
+
 if __name__ == "__main__":
     unittest.main()

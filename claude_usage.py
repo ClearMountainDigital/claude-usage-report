@@ -289,7 +289,12 @@ def detect_plan():
             plan.update(kind="api", label="API key")
         return plan
 
-    billing = ((cfg.get("oauthAccount") or {}).get("billingType") or "").lower()
+    # The file is Claude Code's, not ours: any field can be missing or another type.
+    def as_dict(v):
+        return v if isinstance(v, dict) else {}
+    cfg = as_dict(cfg)
+    billing = as_dict(cfg.get("oauthAccount")).get("billingType")
+    billing = billing.lower() if isinstance(billing, str) else ""
     if billing in PLAN_LABELS:
         plan["kind"], plan["label"] = PLAN_LABELS[billing]
     elif "subscription" in billing:
@@ -301,8 +306,8 @@ def detect_plan():
     # A key set beside a subscription means some work may be billed per token.
     plan["api_key_set"] = plan["kind"] != "api" and bool(os.environ.get("ANTHROPIC_API_KEY"))
 
-    cached = cfg.get("cachedUsageUtilization") or {}
-    util = cached.get("utilization") or {}
+    cached = as_dict(cfg.get("cachedUsageUtilization"))
+    util = as_dict(cached.get("utilization"))
     fetched = cached.get("fetchedAtMs")
     if isinstance(fetched, (int, float)):
         plan["limits_age_h"] = max(0.0, (datetime.now(timezone.utc).timestamp()
@@ -585,7 +590,8 @@ def collect(claude_dir, days):
     model_turns = defaultdict(int)
     turn_bands = {b: {"ctx": 0, "n": 0, "cost": 0.0} for b in TURN_BANDS}
     session_turns = defaultdict(int)                # file -> turns, for shape analysis
-    earlier_turns = defaultdict(int)                # file -> replies before the window
+    earlier_turns = defaultdict(int)                # (file, subagent?) -> replies before the window
+    lane_turns = defaultdict(int)                   # (file, subagent?) -> replies in the window
     session_cost = defaultdict(float)
     events = []                                     # (utc datetime, cost) per reply
 
@@ -624,7 +630,7 @@ def collect(claude_dir, days):
                     if not (mid and key in seen) and not str(msg.get("model") or "").startswith("<"):
                         if mid:
                             seen.add(key)
-                        earlier_turns[f] += 1
+                        earlier_turns[(f, bool(obj.get("isSidechain")))] += 1
                     continue
                 mid = msg.get("id")
                 key = (mid, usage.get("output_tokens"))
@@ -700,7 +706,11 @@ def collect(claude_dir, days):
                 events.append((dt, cost))
                 # Context = everything re-read or written this turn, minus output.
                 ctx = toks["cache_read"] + toks["cache_write"] + toks["input"]
-                n = earlier_turns[f] + session_turns[f]
+                # Depth within its own conversation: older logs keep subagent
+                # replies in the main session's file.
+                lane = (f, bool(obj.get("isSidechain")))
+                lane_turns[lane] += 1
+                n = earlier_turns[lane] + lane_turns[lane]
                 for band in TURN_BANDS:
                     if band[0] <= n <= band[1]:
                         b = turn_bands[band]
@@ -1022,6 +1032,11 @@ def check_concentration(data, a, plan, groups):
         impact=share * 0.15)
 
 
+def cache_share(data):
+    """Percent that caching took off the price of the cached tokens."""
+    return safe_div(data["cache_saved"], data.get("cache_plain", 0.0)) * 100
+
+
 def check_cache(data, a, plan):
     """Judge caching by the money it saved, not by a fixed read-to-write ratio."""
     cw = data["tt_tokens"].get("cache_write", 0)
@@ -1031,7 +1046,7 @@ def check_cache(data, a, plan):
         return None
     ratio = cr / cw
     # Share of the price of the cached tokens that caching took off.
-    pct = data["cache_saved"] / plain * 100
+    pct = cache_share(data)
     if pct >= 50:
         return Finding(
             "cache", "good", "Caching Is Working Well",
@@ -1242,9 +1257,13 @@ def build_kpis(a, data, context_tax, cache_pct):
         ("A month at this rate", fmt_cost0(a["pace"]), "based on your last 7 days",
          "var(--heading)", False),
         ("Saved by caching", fmt_cost0(data["cache_saved"]),
-         ("{} off, so caching is doing its job".format(fmt_pct(cache_pct))
-          if data["cache_saved"] > 0 else "saving to the cache cost more than re-reading saved"),
-         "var(--pos)" if data["cache_saved"] > 0 else "var(--neg)", False),
+         ("{} off the cached tokens, so caching is doing its job".format(fmt_pct(cache_pct))
+          if cache_pct >= 50 else
+          "{} off the cached tokens".format(fmt_pct(cache_pct)) if cache_pct >= 20 else
+          "only {} off the cached tokens".format(fmt_pct(cache_pct)) if data["cache_saved"] > 0
+          else "saving to the cache cost more than re-reading saved"),
+         "var(--pos)" if cache_pct >= 20 else
+         "var(--accent)" if data["cache_saved"] > 0 else "var(--neg)", False),
         ("Spent on re-reading", fmt_pct(context_tax),
          "of the total went on Claude re-reading your work", "var(--neg)", False),
     ]
@@ -2387,7 +2406,7 @@ def build_html(data, days):
         "__PACE__": fmt_cost0(a["pace"]),
         "__RATE7__": fmt_cost(a["rate7"]),
         "__PACEROWS__": build_pace_rows(a),
-        "__KPIS__": build_kpis(a, data, context_tax, cache_pct),
+        "__KPIS__": build_kpis(a, data, context_tax, cache_share(data)),
         "__YTICKS__": yticks,
         "__BARS__": bars,
         "__DAYLABELS__": daylabels,
