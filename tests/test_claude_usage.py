@@ -1112,5 +1112,22 @@ class SixteenthReview(unittest.TestCase):
         self.assertEqual(cu.project_path(folder, cu.Counter({cwd: 2})), cwd)
 
 
+class SeventeenthReview(unittest.TestCase):
+    def test_flat_use_shows_no_rise(self):
+        a = cu.analyse(by_day_data([10.0] * 20 + [0.0]))
+        self.assertAlmostEqual(a["mean"], 10.0)
+        self.assertAlmostEqual(a["ratio"], 1.0)
+        self.assertNotIn("\u25b2", cu.build_pace_rows(a))
+
+    def test_yesterday_only(self):
+        # used yesterday, not yet today: one full day, no halves to compare
+        a = cu.analyse(by_day_data([10.0, 0.0]))
+        rows = cu.build_pace_rows(a)
+        self.assertNotIn("last 0", rows)
+        title, _ = cu.verdict(a, {})
+        self.assertNotIn("Going Down", title)
+        self.assertIn("One Day", title)
+
+
 if __name__ == "__main__":
     unittest.main()

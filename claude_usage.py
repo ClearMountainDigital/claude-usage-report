@@ -969,9 +969,14 @@ def analyse(data):
     daily = [data["by_day"].get(d, 0.0) for d in span]
 
     n = len(daily)
-    max_day = max(daily)
-    peak_i = daily.index(max_day)
-    mean = safe_div(data["grand_cost"], n)
+    # Today isn't over. Every rate, average and trend goes by full days only;
+    # the chart and the period's total still include today.
+    today = datetime.now().astimezone().date()
+    full = daily[:-1] if span[-1] == today and n > 1 else daily
+    nf = len(full)
+    max_day = max(full)
+    peak_i = full.index(max_day)
+    mean = sum(full) / nf
 
     # trailing 7-day mean, one value per day in the span
     trail = []
@@ -979,21 +984,18 @@ def analyse(data):
         window = daily[max(0, i - 6):i + 1]
         trail.append(sum(window) / len(window))
 
-    half = n // 2
-    first_half, last_half = sum(daily[:half]), sum(daily[half:])
+    half = nf // 2
+    first_half, last_half = sum(full[:half]), sum(full[half:])
     # Compare cost per day: with an odd day count the back half is one day longer.
-    ratio = safe_div(safe_div(last_half, n - half), safe_div(first_half, half), 0.0)
-
-    # Today isn't over: the 7-day rate, the monthly estimate and the count of
-    # days without use go by full days only. The chart still shows today.
-    today = datetime.now().astimezone().date()
-    full = daily[:-1] if span[-1] == today and n > 1 else daily
+    ratio = safe_div(safe_div(last_half, nf - half), safe_div(first_half, half), 0.0)
     rate7 = sum(full[-7:]) / len(full[-7:])
+    used = sum(1 for v in full if v > 0)
 
     return {
         "span": span,
         "daily": daily,
         "max_day": max_day,
+        "chart_max": max(daily),
         "peak_date": span[peak_i],
         "peak_i": peak_i,
         "mean": mean,
@@ -1001,10 +1003,11 @@ def analyse(data):
         "rate7": rate7,
         "pace": rate7 * 30,
         "idle": sum(1 for v in full if v == 0),
-        "full_days": len(full),
+        "full_days": nf,
         # Cost per full day in the second half of the period.
-        "late_rate": safe_div(sum(full[half:]), len(full[half:])),
-        "late_days": len(full[half:]),
+        "late_rate": safe_div(last_half, nf - half),
+        "late_days": nf - half,
+        "used_mean": safe_div(sum(full), used),
         "active_days": len(active),
         "first_half": first_half,
         "last_half": last_half,
@@ -1014,7 +1017,7 @@ def analyse(data):
 
 
 def verdict(a, data):
-    n = len(a["daily"])
+    n = a["full_days"]
     ratio, first_half, last_half = a["ratio"], a["first_half"], a["last_half"]
     early, late = a["half"], n - a["half"]
 
@@ -1430,7 +1433,7 @@ def build_pace_rows(a):
 def build_kpis(a, data, context_tax, cache_pct):
     kpis = [
         ("Estimated cost", fmt_cost(data["grand_cost"]),
-         "{} days, about {} a day".format(len(a["daily"]), fmt_cost(a["mean"])),
+         "{} days, about {} a full day".format(len(a["daily"]), fmt_cost(a["mean"])),
          "var(--accent)", True),
         ("A month at this rate", fmt_cost0(a["pace"]), "based on your last 7 full days",
          "var(--heading)", False),
@@ -1459,7 +1462,7 @@ def chart_gap(n):
 
 
 def build_cadence(a):
-    daily, span, max_day = a["daily"], a["span"], a["max_day"]
+    daily, span, max_day = a["daily"], a["span"], a["chart_max"]
     n = len(daily)
     # About 15 day labels at most, so they never run into each other.
     step = 1 if n <= 31 else -(-n // 15)
@@ -1468,7 +1471,7 @@ def build_cadence(a):
 
     bars, labels = [], []
     for i, (d, c) in enumerate(zip(span, daily)):
-        is_peak = c == max_day and c > 0
+        is_peak = i == a["peak_i"] and c > 0
         h = max(3, round(c / max_day * plot)) if c > 0 and max_day else 2
         fill = ("var(--accent)" if is_peak else "var(--mc1)") if c > 0 else "transparent"
         border = "0" if c > 0 else "1px dashed var(--border-strong)"
@@ -1500,7 +1503,7 @@ def build_cadence(a):
     notes = [
         "You didn't use Claude Code on {} of the {} full days. On the days you did, "
         "the average was {}.".format(
-            a["idle"], a["full_days"], fmt_cost(safe_div(a["mean"] * n, a["active_days"]))),
+            a["idle"], a["full_days"], fmt_cost(a["used_mean"])),
         ("Your busiest day cost {}. That's {} an average day, and {} the average of "
          "the 7 days before it.".format(
              fmt_cost(a["max_day"]), fmt_mult(safe_div(a["max_day"], a["mean"], 0)),
