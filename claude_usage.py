@@ -84,6 +84,7 @@ WEB_SEARCH_PER_1K = 10.0
 # Models missing from the table are priced as the current default model and
 # marked "(default)" in the report footer. Add a row when a new model ships.
 DEFAULT_MODEL = "claude-opus-5-5"
+FAST_MULT = 2.0     # fast mode costs this many times the normal price
 
 DISPLAY_NAMES = {
     "claude-fable-5-2": "Fable 5.2",
@@ -173,8 +174,11 @@ def request_prices(model, toks, speed=None, geo=None):
     prompt = toks["input"] + toks["cache_write_5m"] + toks["cache_write_1h"] + toks["cache_read"]
     if m in LONG_PROMPT_RATES and prompt > HAIKU_LONG_PROMPT:
         inp, w5, w1, rd, out = LONG_PROMPT_RATES[m]
-    if speed == "fast" and m in FAST_RATES:
-        f_in, f_out = FAST_RATES[m]
+    if speed == "fast":
+        # Every published fast price is twice the normal one. A model whose fast
+        # price is no longer published (Opus 4.8 had fast mode until
+        # 2026-11-30) is priced the same way.
+        f_in, f_out = FAST_RATES.get(m, (inp * FAST_MULT, out * FAST_MULT))
         scale = f_in / inp
         inp, w5, w1, rd, out = f_in, w5 * scale, w1 * scale, rd * scale, f_out
     g = US_GEO_MULT if geo == "us" else 1.0
@@ -694,10 +698,22 @@ def reply_lane(f, obj, run=0):
     return (f, agent if isinstance(agent, str) and agent else "run{}".format(run))
 
 
-def collect(claude_dir, days):
-    # Whole days: from local midnight `days - 1` days ago up to now.
-    since = datetime.now().astimezone().date() - timedelta(days=max(1, days) - 1)
-    cutoff = datetime.combine(since, datetime.min.time()).astimezone().astimezone(timezone.utc)
+def local_midnight(day):
+    """The start of `day` in local time, as a UTC time."""
+    return datetime.combine(day, datetime.min.time()).astimezone().astimezone(timezone.utc)
+
+
+def collect(claude_dir, days, include_today=False):
+    # The period is whole finished days, ending with yesterday: today isn't over,
+    # so its use would look like a drop in every daily figure. Today's replies
+    # still count in the 5-hour and 7-day limit figures, which are about now.
+    # include_today is for the first day of use, when no day has finished.
+    today = datetime.now().astimezone().date()
+    last_day = today if include_today else today - timedelta(days=1)
+    # Windows can't work with local times before 1970.
+    since = max(last_day - timedelta(days=max(1, days) - 1), date(1970, 1, 2))
+    cutoff = local_midnight(since)
+    end = None if include_today else local_midnight(today)
     limit_from = min(cutoff, datetime.now(timezone.utc) - timedelta(days=7))
     if os.path.isdir(os.path.join(claude_dir, "projects")):
         # Pointed at ~/.claude (or a copy): only projects/ holds the session logs.
@@ -781,9 +797,9 @@ def collect(claude_dir, days):
                     dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
                 except ValueError:
                     continue
-                if dt < cutoff:
-                    # Not counted, but it still sets how deep later replies sit
-                    # in their session.
+                if dt < cutoff or (end and dt >= end):
+                    # Not in the period. It still sets how deep later replies sit
+                    # in their session, and it can be in the limit figures.
                     mid = msg.get("id")
                     key = (mid, usage.get("output_tokens"))
                     if str(msg.get("model") or "").startswith("<"):
@@ -940,6 +956,8 @@ def collect(claude_dir, days):
         "windows": limit_windows(events),
         "days": days,
         "since": since,
+        "last_day": last_day,
+        "include_today": include_today,
         "claude_dir": claude_dir,
         "web_search_cost": web_search_cost,
         "grand_cost": grand_cost,
@@ -962,17 +980,15 @@ def collect(claude_dir, days):
 def analyse(data):
     """Everything the page needs that isn't a raw sum."""
     active = sorted(data["by_day"])
-    # End on today, not the last busy day: quiet days at the end are part of the
-    # trailing rate, the pace and the idle count.
-    first, last = active[0], max(active[-1], datetime.now().astimezone().date())
+    # End on the period's last day, not the last busy day: quiet days at the end
+    # are part of the trailing rate, the pace and the idle count.
+    first = active[0]
+    last = max(active[-1], data.get("last_day") or active[-1])
     span = [first + timedelta(days=i) for i in range((last - first).days + 1)]
     daily = [data["by_day"].get(d, 0.0) for d in span]
 
     n = len(daily)
-    # Today isn't over. Every rate, average and trend goes by full days only;
-    # the chart and the period's total still include today.
-    today = datetime.now().astimezone().date()
-    full = daily[:-1] if span[-1] == today and n > 1 else daily
+    full = daily        # every day in the period is a finished day (see collect)
     nf = len(full)
     max_day = max(full)
     peak_i = full.index(max_day)
@@ -1004,7 +1020,7 @@ def analyse(data):
         "pace": rate7 * 30,
         "idle": sum(1 for v in full if v == 0),
         "full_days": nf,
-        # Cost per full day in the second half of the period.
+        # Cost per day in the second half of the period.
         "late_rate": safe_div(last_half, nf - half),
         "late_days": nf - half,
         "used_mean": safe_div(sum(full), used),
@@ -1312,7 +1328,7 @@ def check_burstiness(data, a, plan):
     return Finding(
         "burst", "low", "Your Use Comes in Bursts",
         "Your busiest day cost {}, {} an average day, and you didn't use Claude Code "
-        "on {} of {} full days".format(
+        "on {} of {} days".format(
             fmt_cost(a["max_day"]), fmt_mult(a["max_day"] / a["mean"]),
             a["idle"], a["full_days"]),
         "Limits refill over a rolling period, so one heavy day can hit a limit even "
@@ -1416,10 +1432,10 @@ def build_pace_rows(a):
         ("A day in the last 7", ("\u25b2 " if a["rate7"] > a["mean"] else "\u25bc ")
          + fmt_cost(a["rate7"]),
          "var(--neg)" if a["rate7"] > a["mean"] else "var(--pos)"),
-        ("A month like the last {} full days".format(late),
+        ("A month like the last {} days".format(late),
          ("\u25b2 " if rate > a["mean"] else "\u25bc ") + fmt_cost0(rate * 30),
          "var(--neg)" if rate > a["mean"] else "var(--pos)"),
-        ("Days you didn't use it", "{} of {} full days".format(a["idle"], a["full_days"]),
+        ("Days you didn't use it", "{} of {}".format(a["idle"], a["full_days"]),
          "var(--body)"),
     ]
     return "\n".join(
@@ -1431,9 +1447,9 @@ def build_pace_rows(a):
 def build_kpis(a, data, context_tax, cache_pct):
     kpis = [
         ("Estimated cost", fmt_cost(data["grand_cost"]),
-         "{} days, about {} a full day".format(len(a["daily"]), fmt_cost(a["mean"])),
+         "{} days, about {} a day".format(len(a["daily"]), fmt_cost(a["mean"])),
          "var(--accent)", True),
-        ("A month at this rate", fmt_cost0(a["pace"]), "based on your last 7 full days",
+        ("A month at this rate", fmt_cost0(a["pace"]), "based on your last 7 days",
          "var(--heading)", False),
         ("Saved by caching", fmt_cost0(data["cache_saved"]),
          ("{} off the cached tokens, so caching is doing its job".format(fmt_pct(cache_pct))
@@ -1499,8 +1515,8 @@ def build_cadence(a):
     before = daily[max(0, a["peak_i"] - 7):a["peak_i"]]
     prior = safe_div(sum(before), len(before))
     notes = [
-        "You didn't use Claude Code on {} of the {} full days. On the days you did, "
-        "the average was {}.".format(
+        "You didn't use Claude Code on {} of the {} days. On the days you did, the "
+        "average was {}.".format(
             a["idle"], a["full_days"], fmt_cost(a["used_mean"])),
         ("Your busiest day cost {}. That's {} an average day, and {} the average of "
          "the 7 days before it.".format(
@@ -1632,10 +1648,7 @@ def build_model_rows(data, order, mcolor):
 
 
 def spark_buckets(span):
-    """The period's full days cut into SPARK_SEGMENTS runs, as even as the count allows."""
-    # Today isn't over: a part that ends on it would look like a drop.
-    if len(span) > 1 and span[-1] == datetime.now().astimezone().date():
-        span = span[:-1]
+    """The period cut into SPARK_SEGMENTS runs of days, as even as the count allows."""
     n = len(span)
     k = max(1, min(SPARK_SEGMENTS, n))
     return [span[i * n // k:(i + 1) * n // k] for i in range(k)]
@@ -1648,8 +1661,6 @@ def week_change(by_day, span, since):
     when only the last week has use.
     """
     last = span[-1]
-    if last == datetime.now().astimezone().date():
-        last -= timedelta(days=1)       # today isn't over: compare full weeks
     if since > last - timedelta(days=13):
         return None
     now = sum(by_day.get(last - timedelta(days=i), 0.0) for i in range(7))
@@ -2422,7 +2433,7 @@ footer{margin-top:64px;padding-top:32px;border-top:1px solid var(--border)}
       <div class="card">
         <h3 class="pace-lbl">Where You&rsquo;re Heading</h3>
         <div class="pace-big"><div class="v">__PACE__</div><div class="u">for 30 days</div></div>
-        <p class="pace-sub">If every day costs what your last 7 full days did: <b>__RATE7__</b> a day.</p>
+        <p class="pace-sub">If every day costs what your last 7 days did: <b>__RATE7__</b> a day.</p>
         <div class="pace-rule"></div>
         __PACEROWS__
       </div>
@@ -2600,8 +2611,11 @@ def build_html(data, days):
                 data["responses"], data["sessions"]),
             "Days and hours are in your local time.",
             "Projects are matched back to their real folders and grouped by the folder they share.",
-            "We looked back {} days. The chart starts on the first day you used Claude Code "
-            "and ends today.".format(days),
+            ("We looked back {} days. The chart starts on the first day you used Claude Code "
+             "and ends yesterday. Today isn't over, so it counts only in the 5-hour and "
+             "7-day limit figures.".format(days) if not data.get("include_today") else
+             "You first used Claude Code today, so this report shows today so far. "
+             "Run it again tomorrow for whole days."),
             "{:,} web searches at $10 per 1,000: {}.".format(
                 data["web_searches"], fmt_cost(data["web_search_cost"])),
             "We read your billing type and limit percentages from Claude Code's settings file. "
@@ -2677,6 +2691,9 @@ def main():
 
     print("Reading Claude Code logs in {} (last {} days)...".format(claude_dir, args.days))
     data = collect(claude_dir, args.days)
+    if data is not None and not data["projects"]:
+        # No finished day yet: show today so far.
+        data = collect(claude_dir, args.days, include_today=True)
     if data is None or not data["projects"]:
         sys.exit("We didn't find any use in the last {} days.".format(args.days))
 

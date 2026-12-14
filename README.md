@@ -17,7 +17,7 @@
 
 </div>
 
-Claude Code keeps a log of every session in `~/.claude/projects/`, and each reply from Claude in that log says how many tokens it used. This tool reads those logs, adds up the last 30 days (or however many you choose), prices each reply at Anthropic's published prices, and saves one web page you can open in any browser. It opens the page for you when it's done.
+Claude Code keeps a log of every session in `~/.claude/projects/`, and each reply from Claude in that log says how many tokens it used. This tool reads those logs, adds up the last 30 finished days (or however many you choose), prices each reply at Anthropic's published prices, and saves one web page you can open in any browser. It opens the page for you when it's done.
 
 ```
 $ python3 claude_usage.py
@@ -108,7 +108,7 @@ No pip packages, no `jq`, no Node.
 |---|---|
 | **Your plan** | Whether you're on a subscription or the API. On a subscription: your real limit use if it's saved, plus your 5-hour and 7-day periods worked out from your logs |
 | **01 · The Big Picture** | Which way your costs are going, where you're heading if every day looks like your last 7, and number cards for the total, a month at this rate, the caching saving and re-reading |
-| **02 · Day by Day** | Every day in the period, quiet days included, with a 7-day average line |
+| **02 · Day by Day** | Every day in the period up to yesterday, quiet days included, with a 7-day average line |
 | **03 · What You're Paying For** | The four kinds of tokens by count, then by cost. The difference between the two is the point. |
 | **04 · Cost by Model** | Each model's share, and what you really pay for every 1,000 tokens it writes, re-reading included |
 | **05 · Projects** | Projects grouped by the folder they live in. Open one to see its folders and how its tokens split. |
@@ -120,7 +120,7 @@ No pip packages, no `jq`, no Node.
 
 | Option | Normally | What it does |
 |---|---|---|
-| `--days N` | `30` | How many days back to look |
+| `--days N` | `30` | How many finished days to look back. The period ends with yesterday: today isn't over, so it counts only in the 5-hour and 7-day limit figures. On your first day of use, the report shows today so far |
 | `--out PATH` | `./claude-usage-report.html` | Where to save the report |
 | `--no-open` | off | Don't open the report in a browser |
 | `--claude-dir PATH` | `~/.claude/projects` (or `projects` in `CLAUDE_CONFIG_DIR`) | Use this if Claude Code keeps its logs somewhere else. `~/.claude` works too |

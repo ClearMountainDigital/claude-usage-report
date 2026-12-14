@@ -94,9 +94,15 @@ class LimitWindows(unittest.TestCase):
         self.assertIsNone(w["five_hour"]["peak_start"])
 
 
+def a_day_ago():
+    """Sample replies are stamped from here back. The period ends with yesterday
+    (see collect), so a reply stamped "now" would fall outside it."""
+    return datetime.now(timezone.utc) - timedelta(days=1)
+
+
 def write_logs(root):
     """A small made-up transcript tree with two projects and three models."""
-    now = datetime.now(timezone.utc).replace(microsecond=0)
+    now = a_day_ago().replace(microsecond=0)
     rows = {
         "proj-a": [("claude-opus-5-5", 10), ("claude-sonnet-5-5", 6)],
         "proj-b": [("claude-fable-5-2", 4), ("claude-haiku-5-5", 3)],
@@ -192,20 +198,21 @@ class Page(unittest.TestCase):
 
 def by_day_data(costs, end=None):
     """A minimal data dict for analyse(): one cost per day, ending on `end`."""
-    end = end or datetime.now().astimezone().date()
+    # The period ends with yesterday: today isn't over (see collect).
+    end = end or datetime.now().astimezone().date() - timedelta(days=1)
     days = [end - timedelta(days=len(costs) - 1 - i) for i in range(len(costs))]
     by_day = {d: c for d, c in zip(days, costs) if c}
-    return {"by_day": by_day, "grand_cost": sum(costs)}
+    return {"by_day": by_day, "grand_cost": sum(costs), "last_day": end}
 
 
 class Analysis(unittest.TestCase):
-    def test_window_ends_today_not_on_the_last_busy_day(self):
+    def test_window_ends_on_the_last_day_not_on_the_last_busy_day(self):
         # busy for 7 days, then quiet for the last 14
         a = cu.analyse(by_day_data([10.0] * 7 + [0.0] * 14))
-        self.assertEqual(a["span"][-1], datetime.now().astimezone().date())
+        self.assertEqual(a["span"][-1],
+                         datetime.now().astimezone().date() - timedelta(days=1))
         self.assertEqual(a["rate7"], 0.0)
-        # today isn't over, so it isn't counted as a day without use
-        self.assertEqual(a["idle"], 13)
+        self.assertEqual(a["idle"], 14)
 
     def test_halves_compared_per_day(self):
         # steady $10/day over an odd number of days is steady, not climbing
@@ -233,7 +240,7 @@ class CacheSaving(unittest.TestCase):
         try:
             d = os.path.join(tmp, "p")
             os.makedirs(d)
-            ts = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+            ts = a_day_ago().isoformat().replace("+00:00", "Z")
             usage = {"input_tokens": 0, "output_tokens": 0,
                      "cache_creation_input_tokens": 1_000_000,
                      "cache_creation": {"ephemeral_1h_input_tokens": 1_000_000,
@@ -341,7 +348,7 @@ class SecondReview(unittest.TestCase):
         try:
             d = os.path.join(tmp, "p")
             os.makedirs(d)
-            ts = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+            ts = a_day_ago().isoformat().replace("+00:00", "Z")
             with open(os.path.join(d, "s.jsonl"), "w", encoding="utf-8") as fh:
                 fh.write(json.dumps({"timestamp": ts, "effort": {"level": "high"}, "message": {
                     "id": "m1", "model": "claude-opus-5-5",
@@ -357,7 +364,7 @@ class SecondReview(unittest.TestCase):
         try:
             path = os.path.join(tmp, "p", "s.jsonl")
             os.makedirs(os.path.dirname(path))
-            now = datetime.now(timezone.utc)
+            now = a_day_ago()
             with open(path, "w", encoding="utf-8") as fh:
                 for i, when in enumerate((now - timedelta(days=5), now - timedelta(minutes=1))):
                     fh.write(json.dumps({
@@ -391,7 +398,7 @@ class ThirdReview(unittest.TestCase):
         try:
             d = os.path.join(tmp, "p")
             os.makedirs(d)
-            now = datetime.now(timezone.utc)
+            now = a_day_ago()
             with open(os.path.join(d, "s.jsonl"), "w", encoding="utf-8") as fh:
                 for i in range(40):
                     when = now - timedelta(days=9) if i < 30 else now - timedelta(hours=40 - i)
@@ -495,7 +502,7 @@ class FifthReview(unittest.TestCase):
         try:
             d = os.path.join(tmp, "p")
             os.makedirs(d)
-            now = datetime.now(timezone.utc)
+            now = a_day_ago()
             rows = [False] * 10 + [True] * 40 + [False]
             with open(os.path.join(d, "s.jsonl"), "w", encoding="utf-8") as fh:
                 for i, side in enumerate(rows):
@@ -523,7 +530,7 @@ class FifthReview(unittest.TestCase):
 def write_replies(path, rows):
     """rows: (session id, agent id or None) per reply, one minute apart, ending now."""
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    now = datetime.now(timezone.utc)
+    now = a_day_ago()
     with open(path, "a", encoding="utf-8") as fh:
         for i, (sid, agent) in enumerate(rows):
             obj = {"timestamp": (now - timedelta(minutes=len(rows) - i)).isoformat()
@@ -737,8 +744,8 @@ class NinthReview(unittest.TestCase):
         # gains a day and its first week label runs backwards.
         tmp = tempfile.mkdtemp(prefix="cur-midnight-")
         try:
-            today = datetime.now().astimezone().date()
-            first = today - timedelta(days=2)
+            yesterday = datetime.now().astimezone().date() - timedelta(days=1)
+            first = yesterday - timedelta(days=2)
             before = (datetime.combine(first, datetime.min.time()).astimezone()
                       - timedelta(minutes=1))
             after = datetime.combine(first, datetime.min.time()).astimezone() + timedelta(minutes=1)
@@ -855,7 +862,7 @@ class EleventhReview(unittest.TestCase):
         # A resumed log copies the first log's 40 replies and adds 20: the new ones
         # are replies 41 to 60, whichever file is read first. Both name orders run,
         # so one of them always reads the original first.
-        now = datetime.now(timezone.utc)
+        now = a_day_ago()
 
         def reply(i, mid):
             return json.dumps({
@@ -910,7 +917,7 @@ class TwelfthReview(unittest.TestCase):
         # its id and usage: 20 replies are 20 turns, not 60.
         tmp = tempfile.mkdtemp(prefix="cur-lines-")
         try:
-            now = datetime.now(timezone.utc)
+            now = a_day_ago()
             d = os.path.join(tmp, "p")
             os.makedirs(d)
             with open(os.path.join(d, "s.jsonl"), "w", encoding="utf-8") as fh:
@@ -1071,20 +1078,44 @@ class SixteenthReview(unittest.TestCase):
         f = cu.check_concentration(data, {}, {}, groups)
         self.assertTrue(f is None or "Sandbox" not in f.stat + f.action)
 
-    def test_today_is_not_a_full_day(self):
-        # steady $10 a day, and nothing yet today
-        a = cu.analyse(by_day_data([10.0] * 20 + [0.0]))
-        self.assertAlmostEqual(a["rate7"], 10.0)
-        self.assertAlmostEqual(a["pace"], 300.0)
-        self.assertEqual(a["idle"], 0)
-        span = a["span"]
-        by_day = {d: 10.0 for d in span[:-1]}
-        self.assertAlmostEqual(cu.week_change(by_day, span, span[0]), 0.0)
+    def test_today_counts_only_in_the_limits(self):
+        # $20 yesterday and $20 so far today
+        tmp = tempfile.mkdtemp(prefix="cur-today-")
+        try:
+            now = datetime.now().astimezone()
+            today = now.date()
+            path = os.path.join(tmp, "p", "s.jsonl")
+            os.makedirs(os.path.dirname(path))
+            midnight = datetime.combine(today, datetime.min.time()).astimezone()
+            with open(path, "w", encoding="utf-8") as fh:
+                for n, when in enumerate((midnight - timedelta(hours=12),
+                                          midnight + (now - midnight) / 2)):
+                    fh.write(json.dumps({
+                        "timestamp": when.astimezone(timezone.utc).isoformat()
+                        .replace("+00:00", "Z"),
+                        "message": {"id": "m{}".format(n), "model": "claude-opus-5-5",
+                                    "usage": {"input_tokens": 0, "output_tokens": 1_000_000}}})
+                             + "\n")
+            data = cu.collect(tmp, 7)
+            first_day = cu.collect(tmp, 7, include_today=True)
+        finally:
+            shutil.rmtree(tmp)
+        yesterday = today - timedelta(days=1)
+        self.assertEqual(data["responses"], 1)
+        self.assertAlmostEqual(data["grand_cost"], 20.0)
+        self.assertEqual(data["last_day"], yesterday)
+        self.assertAlmostEqual(data["windows"]["seven_day"]["current"], 40.0)
+        a = cu.analyse(data)
+        self.assertEqual(a["span"][-1], yesterday)
+        self.assertNotIn(today, [d for b in cu.spark_buckets(a["span"]) for d in b])
+        self.assertAlmostEqual(cu.week_change(data["by_day"], a["span"], a["span"][0]) or 0, 0)
+        # The first day of use: today so far is the period.
+        self.assertAlmostEqual(first_day["grand_cost"], 40.0)
 
     def test_pace_rows_use_full_days(self):
-        rows = cu.build_pace_rows(cu.analyse(by_day_data([10.0] * 20 + [0.0])))
-        self.assertIn("$300", rows)          # a month like the last full days
-        self.assertIn("0 of 20", rows)       # days without use, out of full days
+        rows = cu.build_pace_rows(cu.analyse(by_day_data([10.0] * 20)))
+        self.assertIn("$300", rows)          # a month like the last days
+        self.assertIn("0 of 20", rows)       # days without use
 
     def test_stray_file_does_not_merge_projects(self):
         tmp = tempfile.mkdtemp(prefix="cur-stray-")
@@ -1114,14 +1145,14 @@ class SixteenthReview(unittest.TestCase):
 
 class SeventeenthReview(unittest.TestCase):
     def test_flat_use_shows_no_rise(self):
-        a = cu.analyse(by_day_data([10.0] * 20 + [0.0]))
+        a = cu.analyse(by_day_data([10.0] * 20))
         self.assertAlmostEqual(a["mean"], 10.0)
         self.assertAlmostEqual(a["ratio"], 1.0)
         self.assertNotIn("\u25b2", cu.build_pace_rows(a))
 
     def test_yesterday_only(self):
-        # used yesterday, not yet today: one full day, no halves to compare
-        a = cu.analyse(by_day_data([10.0, 0.0]))
+        # one day in the period: no halves to compare
+        a = cu.analyse(by_day_data([10.0]))
         rows = cu.build_pace_rows(a)
         self.assertNotIn("last 0", rows)
         title, _ = cu.verdict(a, {})
@@ -1131,17 +1162,28 @@ class SeventeenthReview(unittest.TestCase):
 
 class EighteenthReview(unittest.TestCase):
     def test_busy_first_day_is_not_called_one_busy_day(self):
-        a = cu.analyse(by_day_data([10.0, 0, 0, 0, 4, 4, 4, 4, 0.0]))
+        a = cu.analyse(by_day_data([10.0, 0, 0, 0, 4, 4, 4, 4]))
         title, body = cu.verdict(a, {})
         self.assertIn("Going Up", title)
         self.assertNotIn("one busy day", body)
 
-    def test_trend_line_leaves_out_today(self):
-        today = datetime.now().astimezone().date()
-        span = [today - timedelta(days=29 - i) for i in range(30)]
-        parts = cu.spark_buckets(span)
-        self.assertNotIn(today, [d for b in parts for d in b])
-        self.assertEqual(sum(len(b) for b in parts), 29)
+
+
+class NineteenthReview(unittest.TestCase):
+    def test_fast_mode_without_a_listed_price_costs_twice(self):
+        toks = {"input": 1_000_000, "output": 0, "cache_write_5m": 0,
+                "cache_write_1h": 0, "cache_read": 0}
+        normal = cu.request_cost("claude-opus-4-8", toks)
+        self.assertAlmostEqual(cu.request_cost("claude-opus-4-8", toks, speed="fast"), 2 * normal)
+
+    def test_days_before_1970(self):
+        tmp = tempfile.mkdtemp(prefix="cur-1970-")
+        try:
+            write_replies(os.path.join(tmp, "p", "s.jsonl"), [("s", None)])
+            data = cu.collect(tmp, 99999)
+        finally:
+            shutil.rmtree(tmp)
+        self.assertGreaterEqual(data["since"], cu.date(1970, 1, 2))
 
 
 if __name__ == "__main__":
