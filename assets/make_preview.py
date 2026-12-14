@@ -169,7 +169,7 @@ def main():
     # Two patches, both about keeping real data out of the repo:
     #   1) project names come from PROJECTS, not from folders on this machine
     #   2) the plan banner is fabricated, not read from ~/.claude.json
-    cu.group_for = lambda resolved, encoded, base: PROJECTS.get(encoded, ("Other", encoded))
+    cu.group_for = lambda resolved, encoded, base, home_base=None: PROJECTS.get(encoded, ("Other", encoded))
     cu.resolve_project_path = lambda encoded: (None, encoded)
     cu.detect_plan = fake_plan
 
